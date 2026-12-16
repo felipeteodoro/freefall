@@ -13,6 +13,58 @@ local). Atualizado a cada rodada de trabalho.
 | `felipe/dev` | integração do fork: só entra o que passou em revisão e testes | **use este** |
 | `fix/mic-hardware-format` | correção do microfone em 24 kHz (problema 1) | revisado ("ship"), no `felipe/dev` |
 | `integrate/upstream-prs` | 8 PRs do projeto original aprovados na triagem | revisado ("ship"), no `felipe/dev` |
+| `fix/background-replan-loop` | problema 2: para de repetir os mesmos passos | revisado ("ship"), no `felipe/dev` |
+| `fix/context-and-mode` | problemas 5 e 7: contexto velho e modo emprestado | revisado ("ship"), no `felipe/dev` |
+| `fix/computer-use-text-replies` | problema 6 | revisor pediu ajustes: refeito na rodada 3 |
+| `fix/background-focus-gate` | problema 3 | revisor pediu ajustes (um deles de segurança): refeito na rodada 3 |
+
+## Rodada 2: resultado (16/12, ~04:15)
+
+**Correções que entraram no `felipe/dev`** (testes fora do sandbox depois do merge: Python 3086 passando e 35 pulados, nenhuma falha; Swift 471/471; ruff limpo):
+
+- **Loop no Background (problema 2).** Causa confirmada no código: uma tela real sempre muda (cursor, caret), então a trava antiga contra repetição nunca disparava. Agora o mesmo bloco de comandos (por exemplo ⌘T, digitar a URL, Return) roda no máximo duas vezes. Na terceira, a tarefa para e pergunta. No Background, o planejador também é avisado de que a janela pode estar escondida e que tecla aceita não é sinal de falha.
+- **Modo trocado (problema 7).** Um `run_task` com modo agora só "empresta" o modo para aquela tarefa e devolve no fim, de qualquer jeito que ela termine. Descoberta: o app nunca gravava o modo. Era a sessão do cérebro que ficava em dry-run, e por isso nada acontecia na tela.
+- **Contexto velho (problema 5).** As tarefas anteriores vão marcadas com como terminaram (concluída, parada, falhou, inacabada), e o planejador é instruído a nunca continuar nem redigitar algo delas. Isso é uma mitigação: o app ainda manda o texto cru dos pedidos na memória. O resto vai na rodada 3.
+
+**Correções que voltaram para ajuste:**
+
+- **Computer Use (problema 6):** confundiria frases como "estou esperando você escanear o QR code" com uma ação escrita em texto.
+- **Confirmações (problema 3):** a causa foi achada (o cérebro descartava o foco reportado pelo app depois de cada comando, e o app lia o foco do app errado no Background). Mas a correção deixaria o Return passar sozinho em caixas de mensagem (WhatsApp, Messages, Slack), onde Return *envia*. Isso foi recusado e está sendo refeito para valer só em barra de endereço e campos de busca.
+
+**Triagem dos 299 PRs restantes:** os 3 leitores cobriram todos.
+
+- Descartados por não se aplicarem a um Mac com Gemini:
+  - cerca de 90 PRs de Windows ou Linux;
+  - benchmarks;
+  - provedores de terceiros;
+  - recursos só do Live;
+  - localizações;
+  - PRs que já estão no `main`.
+- **Aprovados para integrar** (rodada 3):
+  - #261 (apaga formatos de credencial dos logs);
+  - #629 (risco: ignora caracteres invisíveis);
+  - #494 (tamanho mínimo da cópia da tela);
+  - #438 (espera o primeiro quadro antes de responder ao MCP);
+  - #782 (rejeita `type` incompleto);
+  - #665 (bloqueia scripts baixados rodados por Python, Node etc.);
+  - #653 (MCP: respostas vazias do controle);
+  - #690 (registra o fim da tarefa uma vez só).
+- **Talvez:**
+  - #495 (Esc duplo durante a checagem de conclusão);
+  - #479 (endurece o servidor MCP, mas adiciona um caminho TCP no Windows);
+  - #392 (mantém o `brain.log` entre reinícios: útil para diagnosticar);
+  - #353 (cérebro roda em `~/.freefall` em vez de `/`);
+  - #417 (`rm -r -f` com flags separadas);
+  - #319, #204, #475, #582, #461, #775, #683, #852.
+- **Recusados por segurança** (cerca de 48):
+  - dependabot, CI e instaladores;
+  - mudanças no atualizador (`update.py`, `UpdateController`);
+  - novos endpoints (OpenRouter, Mistral, DevTools/CDP, UI-TARS);
+  - pareamento com celular (#670, #673);
+  - senhas no Keychain (#646);
+  - URL scheme `freefall://` (#393);
+  - localização chinesa que troca o Keychain por arquivo de chave (#798);
+  - clientes Windows que lançam processos.
 
 ## Rodada 1: resultado (16/12, ~03:15)
 
