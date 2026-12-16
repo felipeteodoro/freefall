@@ -109,9 +109,9 @@ REPEATED_STEPS = "skipped a third attempt at the same steps"
 # "football teams"; "pelo zap", not "o vídeo do Zap".
 _IN_APP = r"(?:no|na|pelo|pela|num|via|on|in|using|open|abr[ae]\w*)(?:\s+o)?"
 CHAT_APPS = re.compile(
-    r"whats\s*app|\bwhats\b|\bwpp\b|\bzap\s*zap\b|\bwa\.me\b|telegram|\bt\.me/|imessage|\bslack\b|discord|messenger"
+    r"whats\s*app|\bwpp\b|\bzap\s*zap\b|\bwa\.me\b|telegram|\bt\.me/|imessage|\bslack\b|discord|messenger"
     r"|wechat|skype|microsoft\s+teams"
-    rf"|\b(?:{_IN_APP}|um)\s+zap\b|\bzap\s+(?:pr[oa]s?|para)\b"
+    rf"|\b(?:{_IN_APP}|um|mand\w*|envi\w*|pr[oa]s?)\s+(?:zap|whats)\b|\b(?:zap|whats)\s+(?:pr[oa]s?|para|do|da)\b"
     rf"|\b{_IN_APP}\s+(?:teams|signal|messages|mensagens)\b|\b(?:messages|mensagens)\s+app\b|\bapp\s+(?:de\s+)?mensagens\b",
     re.I,
 )
@@ -122,36 +122,52 @@ CHAT_APP_NAMES = re.compile(
     re.I,
 )
 # "manda ... pro Lucas": up to five words between the verb and the person, who
-# is not "mim" nor a printer, server, folder or the like.
-_TO = (
-    r"(?:pr[oa]s?|para|ao|aos|à)\s+"
-    r"(?!mim\b|me\b|(?:[oa]s?\s+)?(?:impress\w*|servidor\w*|nuvem|lixeira|pasta|drive|disco)\b)"
+# is not "mim" nor a printer, server, e-mail, GitHub or the like.
+_PERSON = (
+    r"(?!mim\b|me\b|(?:[oa]s?\s+)?(?:impress\w*|servidor\w*|nuvem|lixeira|pasta|drive|disco|e-?mail|github|gitlab"
+    r"|site|terminal|computador|pc|mac|celular)\b)"
 )
+_TO = rf"(?:pr[oa]s?|para|ao|aos|à)\s+{_PERSON}"
 _GAP = r"(?:\S+\s+){0,5}?"
-_START = r"(?:^|[,.;:!?]\s*|\b(?:and|e|please|pls)\s+)"
+_START = r"(?:^|[,.;:!?]\s*|\b(?:and|e|please|pls)\s+|\b(?:can|could|would|will)\s+you\s+(?:please\s+)?)"
+# Someone's name: a word, not a host ("ping google.com"), a number or "me".
+_NAME = r"(?!(?:me|us|you|it|him|her|them|localhost)\b)[^\W\d_][\w'-]*(?=\s|$|[,.;:!?](?:\s|$))"
 MESSAGE_WORDS = re.compile(
-    r"\b(?<!error\s)(?<!commit\s)(?<!warning\s)(?<!log\s)messag\w*"
+    r"\b(?<!error\s)(?<!commit\s)(?<!warning\s)(?<!log\s)messag\w*\b"
+    r"(?!\s+(?:in|from|of|on)\s+(?:the\s+)?(?:\w+\s+)?(?:logs?|console|terminal|output)\b)"
     r"|\b(?:msgs?|dms?|repl(?:y|ies)|respond\w*|recados?|conversas?)\b|\bmensage(?:m|ns)\b(?!\s+de\s+erro)"
-    rf"|\b(?:mand\w*|envi\w*|escrev\w*|diz(?:er|e)?|diga|fal(?:a|e|ar)|pergunt\w*|cont(?:e|ar))\s+{_GAP}{_TO}"
-    rf"|\bconta\s+{_GAP}(?:pr[oa]s?|ao|à)\s"
-    r"|\bfal(?:a|e|ar)\s+com\s+(?!mim\b)|\bavis(?:a|e|ar|em)\s+(?:[oa]s?|pr[oa]s?|para|ao|à)\s"
-    rf"|{_START}(?:text|tell|ping|dm)\s+(?!(?:me|us|you|it|him|her|them)\b)\w"
-    rf"|{_START}send\s+(?!(?:me|us|it|this|that|these|those|the|a|an|my|our|your|some|all)\b)\w+\s+"
-    r"(?:a|an|the|my|this|that|some|our)\b",
+    r"|\b(?:mand\w*|envi\w*|escrev\w*|diz(?:er|e)?|diga|fal(?:a|e|ar)|pergunt\w*|cont(?:e|ar)|ped\w*|cham\w*"
+    rf"|convid\w*|desej\w*|lembr\w*)\s+{_GAP}{_TO}"
+    rf"|\bconta\s+{_GAP}(?:pr[oa]s?|ao|à)\s+{_PERSON}"
+    rf"|\bfal(?:a|e|ar)\s+com\s+(?!mim\b)|\b(?:avis|lembr)(?:a|e|ar|em)\s+(?:[oa]s?|pr[oa]s?|para|ao|à)\s+{_PERSON}"
+    rf"|{_START}(?:text|tell|ping|dm|message)\s+{_NAME}"
+    rf"|{_START}send\s+{_NAME}\s+(?:a|an|the|my|this|that|some|our)\b"
+    rf"|{_START}let\s+(?:{_NAME}\s+){{1,3}}?know\b"
+    rf"|{_START}(?:ask|remind)\s+(?:{_NAME}\s+){{1,3}}?(?:if|whether|to|about|that|of)\b"
+    rf"|{_START}write\s+(?:a\s+(?:message|note)\s+)?to\s+(?!(?:the|a|an|this|that|my|disk|file)\b){_NAME}",
     re.I,
 )
-# A search field by its name (WhatsApp's is a text area named "Search ...").
-SEARCH_NAME = re.compile(r"search|pesquis|busca|procur", re.I)
+# A search field by its name: the name starts with a search word ("Search or
+# start a new chat", "Pesquisar..."), and no name speaks of a message. Slack
+# and Discord name a message box after its channel or person ("Message
+# #research", "Mensagem para Pesquisa de Campo"): never a search field.
+SEARCH_NAME = re.compile(r"^\s*(?:search|pesquis|busca|procur)", re.I)
+MESSAGE_NAME = re.compile(r"messag|mensag|mensaje|type\s+a|digit|escrev|write", re.I)
+# Only one-line fields can be search fields: a message box is a text area.
+ONE_LINE_ROLES = frozenset({"AXTextField", "AXComboBox", "combobox"})
 # Keys that only edit text or change nothing on screen, with or without
-# modifiers (option+left, cmd+delete); one character or space types it.
+# modifiers (option+left, cmd+delete).
 QUIET_KEYS = frozenset(
     {"delete", "forwarddelete", "left", "right", "space", "capslock", "volumeup", "volumedown", "mute"}
 )
 # Shortcuts that edit (select all, copy, cut, paste, undo, bold) or only put
 # the keyboard in a text field (a new tab's address bar, find, a new chat's
-# or a switcher's search): typing after them opens no chat.
-QUIET_SHORTCUTS = frozenset("acxzvbiutlfnk")
-SHIFTS = frozenset({"shift", "rightshift"})
+# or a switcher's search): typing after them opens no chat. Cmd with one of
+# these letters (or cmd+shift+z, redo), or control+a, c, x, v or z (editing
+# on a PC). Shift or option alone with a character types it.
+QUIET_CMD = frozenset("acxzvbiutlfnk")
+QUIET_CONTROL = frozenset("acxvz")
+TYPING_CHORDS = (frozenset(), frozenset({"shift"}), frozenset({"option"}), frozenset({"shift", "option"}))
 
 
 def is_messaging(task: str, apps: Iterable[str] = ()) -> bool:
@@ -163,13 +179,24 @@ def is_messaging(task: str, apps: Iterable[str] = ()) -> bool:
     )
 
 
+def _chord(keys: set[str]) -> frozenset[str]:
+    """The modifiers among `keys`, the right-hand ones as the left."""
+    return frozenset(k.removeprefix("right") for k in keys & MODIFIERS)
+
+
+def _types_char(key: str, chord: frozenset[str]) -> bool:
+    """A character or space, alone or with shift or option: it types."""
+    return (len(key) == 1 or key == "space") and chord in TYPING_CHORDS
+
+
 def may_switch_chat(cmd: Command) -> bool:
     """A line after which another chat may be open: a click or press on
     anything (a chat in the list, a contact, a search result), an `open`,
     typing a line break (Return in a search field opens a result), and any
-    key or shortcut pressed or held but those that only edit text
-    (`QUIET_KEYS`, `QUIET_SHORTCUTS`): Return, Tab, arrows, Home, cmd+1,
-    cmd+] and the like move through a list or between chats."""
+    key or shortcut pressed or held but those that only edit or type text
+    (`QUIET_KEYS`, `QUIET_CMD`, `QUIET_CONTROL`, `TYPING_CHORDS`): Return,
+    Tab, arrows, Home, cmd+1, cmd+], cmd+shift+t and the like move through a
+    list or between chats."""
     v, a = cmd.verb, cmd.args
     if v in ("click", "double", "drag", "el_press", "el_focus", "open"):
         return True
@@ -181,9 +208,15 @@ def may_switch_chat(cmd: Command) -> bool:
     if v != "press":
         return False
     keys = set(a["keys"])
-    chord = (keys & MODIFIERS) - SHIFTS
+    chord = _chord(keys)
     for k in keys - MODIFIERS:
-        if k in QUIET_KEYS or (len(k) == 1 and (not chord or k in QUIET_SHORTCUTS)):
+        if k in QUIET_KEYS or _types_char(k, chord):
+            continue
+        if len(k) == 1 and (
+            (chord == {"cmd"} and k in QUIET_CMD)
+            or (chord == {"cmd", "shift"} and k == "z")
+            or (chord == {"control"} and k in QUIET_CONTROL)
+        ):
             continue
         return True
     return False
@@ -191,28 +224,44 @@ def may_switch_chat(cmd: Command) -> bool:
 
 def types_or_sends(cmd: Command) -> bool:
     """A line that puts text where the keyboard is, or sends it: typing,
-    pasting, a character or space pressed alone, Return (in a chat's message
-    box Return sends)."""
+    pasting, a character or space pressed or held (alone, or with shift or
+    option), Return (in a chat's message box Return sends)."""
     v, a = cmd.verb, cmd.args
     if v in ("type", "el_type"):
         return True
     if v == "press":
         keys = set(a["keys"])
-        base, chord = keys - MODIFIERS, (keys & MODIFIERS) - SHIFTS
-        if "return" in keys or ("v" in base and chord & {"cmd", "rightcmd", "control", "rightcontrol"}):
+        base, chord = keys - MODIFIERS, _chord(keys)
+        if "return" in keys or ("v" in base and chord & {"cmd", "control"}):
             return True
-        return len(base) == 1 and not chord and (base == {"space"} or len(next(iter(base))) == 1)
-    return v == "hold" and a.get("key") == "return"
+        return len(base) == 1 and _types_char(next(iter(base)), chord)
+    if v == "hold":
+        key = a.get("key", "")
+        return key == "return" or _types_char(key, frozenset())
+    return False
+
+
+def is_search_field(role: str | None, names: Iterable[str]) -> bool:
+    """A search field: its role says so (AXSearchField), or a one-line text
+    field whose name starts with a search word while none of its names
+    speaks of a message (`SEARCH_NAME`, `MESSAGE_NAME`). A text area never
+    is: chat apps' message boxes are text areas named after the chat."""
+    if role == "AXSearchField":
+        return True
+    names = [n for n in names if isinstance(n, str)]
+    return (
+        role in ONE_LINE_ROLES
+        and any(SEARCH_NAME.match(n) for n in names)
+        and not any(MESSAGE_NAME.search(n) for n in names)
+    )
 
 
 def field_kind(el: dict) -> str | None:
-    """The kind of text field `el` is: search (its role, or a search word in
-    one of its names), text (any other: a message box), or None."""
+    """The kind of text field `el` is: search (`is_search_field`), text (any
+    other: a message box), or None."""
     if el.get("role") not in TEXT_ROLES:
         return None
-    if el.get("role") == "AXSearchField" or any(SEARCH_NAME.search(n) for n in element_names(el)):
-        return "search"
-    return "text"
+    return "search" if is_search_field(el.get("role"), element_names(el)) else "text"
 
 
 def moves_focus(cmd: Command) -> bool:
@@ -899,7 +948,9 @@ class Brain:
         obs = res.observed
         if obs.get("via") != "ax-focus" or obs.get("role") not in TEXT_ROLES:
             return None
-        return "search" if obs.get("role") == "AXSearchField" or obs.get("search") else "text"
+        # The sink sets `search` by is_search_field; never on a text area.
+        one_line = obs.get("role") in ONE_LINE_ROLES
+        return "search" if obs.get("role") == "AXSearchField" or (obs.get("search") and one_line) else "text"
 
     def _note_chat_switch(self, cmd: Command, res: ExecResult) -> None:
         """After a line ran: remember it when another chat may be open now

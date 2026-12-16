@@ -27,7 +27,7 @@ import json
 import pytest
 
 from freefall.act.executor import ExecResult
-from freefall.brain.loop import MESSAGE_WORDS, is_messaging, may_switch_chat, types_or_sends
+from freefall.brain.loop import MESSAGE_WORDS, is_messaging, is_search_field, may_switch_chat, types_or_sends
 from freefall.brain.prompt import MESSAGING_HINT
 from freefall.commands import parse_line
 from freefall.decide.fake import FakeDecider
@@ -178,7 +178,7 @@ def test_a_click_the_client_says_pressed_something_holds_typing():
 W, H = 1280, 831  # test_brain's frame
 ROW = dict(n=1, role="AXRow", title="Lucas Silva", x=0, y=270, w=420, h=60)
 BOX = dict(n=2, role="AXTextArea", placeholder="Type a message", x=440, y=740, w=800, h=40)
-SEARCH = dict(n=3, role="AXTextArea", title="Search or start a new chat", x=0, y=80, w=420, h=40)
+SEARCH = dict(n=3, role="AXTextField", title="Search or start a new chat", x=0, y=80, w=420, h=40)
 
 
 def with_table(brain):
@@ -293,6 +293,20 @@ def test_dry_run_has_nothing_to_check():
         ("send Lucas the link", (), True),
         ("send it to Lucas on Signal", (), True),
         ("dm Lucas", (), True),
+        ("pede pro Lucas trazer o carregador", (), True),
+        ("chama o Lucas pra jantar", (), True),
+        ("convida a Ana pra festa", (), True),
+        ("deseja feliz aniversário pra Ana", (), True),
+        ("lembra o Lucas de trazer o carregador", (), True),
+        ("manda um whats pro Lucas", (), True),
+        ("can you text Lucas that I'm late", (), True),
+        ("could you tell Lucas I'm late", (), True),
+        ("can you please let Lucas Vieira know I'm late", (), True),
+        ("let Lucas know I'm late", (), True),
+        ("ask Lucas if he is coming", (), True),
+        ("would you ask Ana whether she is free", (), True),
+        ("remind Lucas to bring the charger", (), True),
+        ("write to Lucas that I'm late", (), True),
         # Not messages, though some words could name a chat app.
         ("open YouTube in Brave", (), False),
         ("abre o YouTube no Brave", ("Brave Browser",), False),
@@ -314,6 +328,18 @@ def test_dry_run_has_nothing_to_check():
         ("send this to the trash", (), False),
         ("copy the text to the clipboard", (), False),
         ("type the text in the box", (), False),
+        ("ping google.com in the terminal", (), False),
+        ("ping 8.8.8.8", (), False),
+        ("ping localhost", (), False),
+        ("whats the weather in Tokyo", (), False),
+        ("conta pra mim quantas abas estão abertas", (), False),
+        ("manda o relatório pro e-mail", (), False),
+        ("envia o código pro GitHub", (), False),
+        ("show me the messages in the server logs", (), False),
+        ("let me know when it finishes", (), False),
+        ("can you tell me the time", (), False),
+        ("remind me to drink water", (), False),
+        ("write to the file", (), False),
     ],
 )
 def test_message_tasks(task, apps, expected):
@@ -336,6 +362,10 @@ def test_message_words_are_whole_words():
         ("press cmd+return", True, True),
         ("press cmd+v", False, True),
         ("press control+v", False, True),
+        ("press control+c", False, False),
+        ("press option+e", False, True),  # a dead key: it types an accent
+        ("press option+n", False, True),
+        ("press cmd+n", False, False),  # a new chat's search
         ("press shift+return", True, True),
         ('type "oi"', False, True),
         ('type "Lucas Vieira\\n"', True, True),  # a line break opens the first search result
@@ -365,6 +395,14 @@ def test_message_words_are_whole_words():
         ("hold down", True, False),
         ("hold shift", False, False),
         ("hold mouse", True, False),
+        ("hold a", False, True),
+        ("hold space", False, True),
+        # With shift, cmd+<letter> is another shortcut: reopen a tab, jump to a chat.
+        ("press cmd+shift+t", True, False),
+        ("press cmd+shift+k", True, False),
+        ("press cmd+shift+a", True, False),
+        ("press control+n", True, False),  # next row
+        ("press control+p", True, False),
     ],
 )
 def test_lines_that_switch_chats_and_lines_that_type_or_send(line, switches, enters):
@@ -402,7 +440,7 @@ FIND_AND_SEND = (
     "box",
     [
         {"via": "ax-focus", "role": "AXSearchField"},
-        {"via": "ax-focus", "role": "AXTextArea", "search": "1"},  # WhatsApp Web: a text area named "Search ..."
+        {"via": "ax-focus", "role": "AXTextField", "search": "1"},  # a one-line field named "Search ..."
     ],
 )
 def test_a_name_typed_in_a_search_field_runs_after_open_and_the_message_waits(box):
@@ -434,6 +472,83 @@ def test_a_message_box_after_another_chat_may_have_opened_is_still_held():
     result = asyncio.run(brain.run(TASK))
     assert result.status == "done" and result.turns == 2 and typed(backend) == [SENT]
     assert f'type "{SENT}" (held: open "WhatsApp" ran first' in contexts(provider)[1]
+
+
+# Slack and Discord name a message box after its channel or person; a chat's
+# name can reach the label too. None of these is a search field.
+COMPOSER_LABELS = [
+    "Message #research",
+    "Message #procurement",
+    "Message #user-research",
+    "Mensagem para Pesquisa de Campo",
+    "Message @buscape",
+]
+
+
+@pytest.mark.parametrize("label", COMPOSER_LABELS)
+def test_a_message_box_named_after_a_search_word_is_no_search_field(label):
+    from freefall.server.dispatch import _observed
+
+    task = f"manda no Slack pro time de compras: {SENT}"
+    script = f'click 200 300\nclick 640 760\ntype "{SENT}"\npress return\ndone "sent"\n'
+    brain, provider, backend = run([script, SEND])
+
+    def client(cmd):
+        # What the macOS client reports for each click, through the server's sink.
+        raw = {"via": "ax-focus", "role": "AXTextArea", "label": label} if cmd.args["y"] > 500 else {"via": "ax-press"}
+        return _observed({"observed": raw})
+
+    as_client(brain, client)
+    result = asyncio.run(brain.run(task))
+    assert result.status == "done" and result.turns == 2
+    assert typed(backend) == [SENT] and returns(backend) == 1
+    assert f'type "{SENT}" (held: click 200 300 ran first' in contexts(provider)[1]
+
+
+def test_typing_by_id_into_a_message_box_named_after_research_after_a_row_click_is_held():
+    box = dict(BOX, placeholder="Message #user-research")
+    script = f'click 200 300\ntype #2 "{SENT}"\npress return\ndone "sent"\n'
+    brain, provider, backend = run([script, SEND])
+    store = ElementStore()
+    store.put(parse_table(dict(table="t1", frame_seq=1 << 20, frame=[W, H], elements=[ROW, box])))
+    brain.elements = store
+    ran = as_client(brain)
+    result = asyncio.run(brain.run(TASK))
+    assert result.status == "done" and result.turns == 2
+    assert ran.count("press return") == 1 and sum(SENT in line for line in ran) == 1
+
+
+@pytest.mark.parametrize(
+    "role, names, expected",
+    [
+        ("AXSearchField", [], True),
+        ("AXSearchField", ["Message #research"], True),  # the role says so
+        ("AXTextField", ["Search or start a new chat"], True),
+        ("AXTextField", ["Pesquisar ou começar uma nova conversa"], True),
+        ("AXTextField", ["search-input"], True),
+        ("AXComboBox", ["Buscar"], True),
+        ("AXTextArea", ["Search or start a new chat"], False),  # a text area never is
+        ("AXTextField", ["Message #research"], False),
+        ("AXTextField", ["Search", "Message @buscape"], False),  # one name speaks of a message
+        ("AXTextField", ["Type a message", "search"], False),
+        ("AXTextField", ["Mensagem para Pesquisa de Campo"], False),
+        ("AXTextField", ["Research notes"], False),  # does not start with the word
+        ("AXTextField", [], False),
+        ("AXButton", ["Search"], False),
+        (None, ["Search"], False),
+    ],
+)
+def test_what_counts_as_a_search_field(role, names, expected):
+    assert is_search_field(role, names) is expected
+    if role is not None:
+        assert _observed_flag(role, names) is expected
+
+
+def _observed_flag(role, names):
+    from freefall.server.dispatch import _observed
+
+    raw = {"via": "ax-focus", "role": role, **dict(zip(("title", "label", "id"), names))}
+    return _observed({"observed": raw}).get("search") == "1"
 
 
 def test_return_in_a_message_box_after_open_is_held():
@@ -500,11 +615,11 @@ def test_the_sink_keeps_only_how_the_client_ran_a_line_and_the_role():
     res = asyncio.run(sink.execute(parse_line("click 10 10", width=W, height=H), brain.ring.newest()))
     assert res.error is None and res.observed == {"via": "ax-focus", "role": "AXTextArea"}
     # A search field is named by a flag, never by its name.
-    search = {"ok": True, "observed": {"via": "ax-focus", "role": "AXTextArea", "label": "Pesquisar ou começar"}}
+    search = {"ok": True, "observed": {"via": "ax-focus", "role": "AXTextField", "label": "Pesquisar ou começar"}}
     res = asyncio.run(
         WireSink(Session(brain, search)).execute(parse_line("click 10 10", width=W, height=H), brain.ring.newest())
     )
-    assert res.observed == {"via": "ax-focus", "role": "AXTextArea", "search": "1"}
+    assert res.observed == {"via": "ax-focus", "role": "AXTextField", "search": "1"}
     draft = {"ok": True, "observed": {"via": "ax-insert", "role": "AXTextArea", "value": "search for it"}}
     res = asyncio.run(
         WireSink(Session(brain, draft)).execute(parse_line('type "x"', width=W, height=H), brain.ring.newest())
