@@ -34,7 +34,6 @@ from ..commands import (
     Rejected,
     coordinate_space,
     element_name,
-    element_names,
     element_describe,
     parse_line,
     quote,
@@ -137,38 +136,86 @@ CHAT_APP_NAMES = re.compile(
     r"|\bteams\b|messenger|wechat|skype",
     re.I,
 )
+# Assistants, apps and streams: never the one a message is for ("ask ChatGPT
+# to", "write to stdout", "pede pro Google", "manda pro Spotify"). Claude,
+# Alexa and Gemini are people's names too: `_ASSISTANTS`, not counted only in
+# "ask/remind Claude to ...".
+_NOT_PEOPLE = (
+    r"chatgpt|gpt|siri|google|copilot|chrome|safari|firefox|brave|docker|stdout|stderr|localhost|spotify|youtube"
+)
+_ASSISTANTS = r"claude|alexa|gemini"
 # "manda ... pro Lucas": up to five words between the verb and the person, who
 # is not "mim" nor a printer, server, e-mail, GitHub or the like.
 _PERSON = (
     r"(?!mim\b|me\b|(?:[oa]s?\s+)?(?:impress\w*|servidor\w*|nuvem|lixeira|pasta|drive|disco|e-?mail|github|gitlab"
-    r"|site|terminal|computador|pc|mac|celular)\b)"
+    rf"|site|terminal|computador|pc|mac|celular|{_NOT_PEOPLE})\b)"
 )
 _TO = rf"(?:pr[oa]s?|para|ao|aos|à)\s+{_PERSON}"
+# After pede, chama, convida, deseja, lembra, "pra casa", "pro almoço", "pra
+# amanhã" name no one, and neither does "pra/para" + a lowercase infinitive
+# not followed by another ("pede pra abrir o Chrome"). After pro, ao or à a
+# word is a person ("pede pro edgar trazer"), and so is "pra ester comprar".
+_INF = r"(?-i:[a-zà-ú]\w*(?:ar|er|ir))\b"
+_NOT_SOMEONE = r"(?!(?:casa|almo[cç]o|jantar|janta|amanh[aã]|hoje|depois)\b)"
+_TO_SOMEONE = (
+    rf"(?:(?:pros?|ao|aos|à)\s+{_PERSON}{_NOT_SOMEONE}"
+    rf"|(?:pras?|para)\s+{_PERSON}{_NOT_SOMEONE}(?!{_INF}(?!\s+{_INF})))"
+)
+# "deseja aplicar as mudanças": the verb with an infinitive and its object.
+_VERB_PHRASE = rf"(?!{_INF}\s+(?:[oa]s?|um|uma|uns|umas)\b)"
 _GAP = r"(?:\S+\s+){0,5}?"
 _START = r"(?:^|[,.;:!?]\s*|\b(?:and|e|please|pls)\s+|\b(?:can|could|would|will)\s+you\s+(?:please\s+)?)"
-# Someone's name: a word, not a host ("ping google.com"), a number or "me".
-_NAME = r"(?!(?:me|us|you|it|him|her|them|localhost)\b)[^\W\d_][\w'-]*(?=\s|$|[,.;:!?](?:\s|$))"
+# Someone's name: a word, not a host ("ping google.com"), a number, "me",
+# "the" ("tell the time") or an app ("ask Siri").
+_NAME = (
+    r"(?!(?:me|us|you|it|him|her|them|the|a|an|this|that|what|how|why|when|where|which|whether|if|time"
+    rf"|{_NOT_PEOPLE})\b)[^\W\d_][\w'-]*(?=\s|$|[,.;:!?](?:\s|$))"
+)
+# "the team", "the boss", "the landlord": people too.
+_GROUP = (
+    r"the\s+(?:team|group|family|channel|chat|class|crew|squad|guys|kids|boss|manager|landlord|landlady|plumber"
+    r"|client|customer|doctor|teacher|neighbou?rs?|parents|mom|mum|dad|staff|office|lads|girls|boys)\b"
+)
+_WHO = rf"(?:{_GROUP}|{_NAME})"
 MESSAGE_WORDS = re.compile(
     r"\b(?<!error\s)(?<!commit\s)(?<!warning\s)(?<!log\s)messag\w*\b"
     r"(?!\s+(?:in|from|of|on)\s+(?:the\s+)?(?:\w+\s+)?(?:logs?|console|terminal|output)\b)"
     r"|\b(?:msgs?|dms?|repl(?:y|ies)|respond\w*|recados?|conversas?)\b|\bmensage(?:m|ns)\b(?!\s+de\s+erro)"
-    r"|\b(?:mand\w*|envi\w*|escrev\w*|diz(?:er|e)?|diga|fal(?:a|e|ar)|pergunt\w*|cont(?:e|ar)|ped\w*|cham\w*"
-    rf"|convid\w*|desej\w*|lembr\w*)\s+{_GAP}{_TO}"
+    r"|\b(?:mand\w*|envi\w*|escrev\w*|diz(?:er|e)?|diga|fal(?:a|e|ar)|pergunt\w*|cont(?:e|ar))"
+    rf"\s+{_GAP}{_TO}"
+    rf"|\b(?:ped|cham|convid|desej|lembr)\w*\s+{_VERB_PHRASE}{_GAP}{_TO_SOMEONE}"
+    r"|\b(?:cham|convid)(?:a|e|ar)\s+[oa]s?\s+(?!(?:uber|t[aá]xi|elevador|carro|motorista|fun[cç][aã]o|m[eé]todo"
+    r"|rotina|api|script|endpoint|comando|servi[cç]o|classe|query|callback|janela|aba|p[aá]gina|tela)\b)"
+    r"[^\W\d_][\w'-]*\s+(?:pr[oa]|para)\b"
     rf"|\bconta\s+{_GAP}(?:pr[oa]s?|ao|à)\s+{_PERSON}"
-    rf"|\bfal(?:a|e|ar)\s+com\s+(?!mim\b)|\b(?:avis|lembr)(?:a|e|ar|em)\s+(?:[oa]s?|pr[oa]s?|para|ao|à)\s+{_PERSON}"
-    rf"|{_START}(?:text|tell|ping|dm|message)\s+{_NAME}"
-    rf"|{_START}send\s+{_NAME}\s+(?:a|an|the|my|this|that|some|our)\b"
-    rf"|{_START}let\s+(?:{_NAME}\s+){{1,3}}?know\b"
-    rf"|{_START}(?:ask|remind)\s+(?:{_NAME}\s+){{1,3}}?(?:if|whether|to|about|that|of)\b"
-    rf"|{_START}write\s+(?:a\s+(?:message|note)\s+)?to\s+(?!(?:the|a|an|this|that|my|disk|file)\b){_NAME}",
+    rf"|\bfal(?:a|e|ar)\s+com\s+(?!mim\b)|\bavis(?:a|e|ar|em)\s+(?:(?:[oa]s?|pr[oa]s?|para|ao|à)\s+{_PERSON}|el[ea]s?\b)"
+    r"|\blembr(?:a|e|ar)\s+[oa]s?\s+(?!(?:senha|data|hora|nome|n[uú]mero|endere[cç]o|c[oó]digo)\b)[^\W\d_][\w'-]*\s+"
+    r"(?:d[eoa]s?|que|sobre)\b"
+    rf"|\bagradec\w*\s+(?:[oa]s?|ao|à|pr[oa]s?|para)\s+{_PERSON}"
+    rf"|\btext(?:a|ar|e)\s+(?:(?:[oa]s?|pr[oa]s?|para)\s+)?{_PERSON}[^\W\d_]"
+    rf"|{_START}(?:text|tell|ping|dm|message|notify)\s+{_WHO}"
+    rf"|{_START}send\s+{_WHO}\s+(?:a|an|the|my|this|that|some|our)\b"
+    rf"|{_START}let\s+(?:the\s+[^\W\d_][\w'-]*\s+|(?:{_WHO}\s+){{1,3}}?)know\b"
+    rf"|{_START}(?:ask|remind)\s+(?!(?:{_ASSISTANTS})\s+to\b)(?:{_WHO}\s+){{1,3}}?"
+    r"(?:if|whether|to|about|that|of|what|how|when|where|why)\b"
+    rf"|{_START}write\s+(?:a\s+(?:message|note)\s+)?to\s+{_WHO}"
+    rf"|{_START}drop\s+(?:{_WHO}\s+){{1,3}}?an?\s+(?:line|note|message|text)\b",
     re.I,
 )
-# A search field by its name: the name starts with a search word ("Search or
-# start a new chat", "Pesquisar..."), and no name speaks of a message. Slack
-# and Discord name a message box after its channel or person ("Message
-# #research", "Mensagem para Pesquisa de Campo"): never a search field.
-SEARCH_NAME = re.compile(r"^\s*(?:search|pesquis|busca|procur)", re.I)
+# A search field by its name: a search word standing alone at the start,
+# then nothing, punctuation, "or" or a word like chats or input ("Search",
+# "Search or start a new chat", "Pesquisar ou começar...", "search-input",
+# "searchField"); never "Busca Pé", "Pesquisa de Campo", "Procurar
+# destinatário" or "Searching for Lucas". And no name speaks of a message:
+# Slack and Discord name a message box after its channel or person
+# ("Message #research"). Only a field's own names count (`OWN_NAMES`).
+SEARCH_NAME = re.compile(
+    r"^\s*(?i:search|pesquisar|buscar|procurar|busca|pesquisa)"
+    r"(?:\s*$|\s*[.…:(⌘,|]|[-_]|[A-Z][a-z]|\s+(?i:or|ou|in|em|no|na|nos|nas|chats?|conversas?|conversations?"
+    r"|contacts?|contatos?|people|pessoas|input|box|field|bar|campo|caixa)\b)"
+)
 MESSAGE_NAME = re.compile(r"messag|mensag|mensaje|type\s+a|digit|escrev|write", re.I)
+OWN_NAMES = ("title", "label", "placeholder", "id")
 # Only one-line fields can be search fields: a message box is a text area.
 ONE_LINE_ROLES = frozenset({"AXTextField", "AXComboBox", "combobox"})
 # Keys that only edit text or change nothing on screen, with or without
@@ -273,11 +320,12 @@ def is_search_field(role: str | None, names: Iterable[str]) -> bool:
 
 
 def field_kind(el: dict) -> str | None:
-    """The kind of text field `el` is: search (`is_search_field`), text (any
-    other: a message box), or None."""
+    """The kind of text field `el` is: search (`is_search_field` on its own
+    names, as the server's sink reads them: no tooltip, no ancestor), text
+    (any other: a message box), or None."""
     if el.get("role") not in TEXT_ROLES:
         return None
-    return "search" if is_search_field(el.get("role"), element_names(el)) else "text"
+    return "search" if is_search_field(el.get("role"), (el.get(k) for k in OWN_NAMES)) else "text"
 
 
 def moves_focus(cmd: Command) -> bool:

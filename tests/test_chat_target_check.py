@@ -23,11 +23,19 @@ test_brain; the last test runs a session over a local test socket.
 
 import asyncio
 import json
+import time
 
 import pytest
 
 from freefall.act.executor import ExecResult
-from freefall.brain.loop import MESSAGE_WORDS, is_messaging, is_search_field, may_switch_chat, types_or_sends
+from freefall.brain.loop import (
+    MESSAGE_WORDS,
+    field_kind,
+    is_messaging,
+    is_search_field,
+    may_switch_chat,
+    types_or_sends,
+)
 from freefall.brain.prompt import MESSAGING_HINT
 from freefall.commands import parse_line
 from freefall.decide.fake import FakeDecider
@@ -307,6 +315,42 @@ def test_dry_run_has_nothing_to_check():
         ("would you ask Ana whether she is free", (), True),
         ("remind Lucas to bring the charger", (), True),
         ("write to Lucas that I'm late", (), True),
+        ("notify Lucas I'm late", (), True),
+        ("texta o Lucas", (), True),
+        ("agradece a Ana", (), True),
+        ("drop Ana a line", (), True),
+        ("tell the team that the build is done", (), True),
+        ("pede pro Edgar trazer o bolo", (), True),  # a name that ends like an infinitive
+        ("chama o Oscar pra jantar", (), True),
+        # Lowercase names that end like an infinitive; groups and roles; Claude and Alexa as people.
+        ("pede pro edgar trazer o carregador", (), True),
+        ("pede pro walter ligar", (), True),
+        ("pede pra ester comprar pão", (), True),
+        ("pede pra jennifer mandar o arquivo", (), True),
+        ("deseja parabéns pro edgar", (), True),
+        ("chama o edgar pra jantar", (), True),
+        ("chama a galera pra jogar", (), True),
+        ("lembra a Ana da reunião", (), True),
+        ("lembra o Lucas do dentista", (), True),
+        ("lembra a Ana sobre a reunião", (), True),
+        ("lembra o pessoal da reunião", (), True),
+        ("Lucas, avisa ele que eu atraso", (), True),
+        ("tell the boss I'm late", (), True),
+        ("let the team know I'm late", (), True),
+        ("let the boss know", (), True),
+        ("remind the team to submit the report", (), True),
+        ("ask the team if they are free", (), True),
+        ("ask Ana what time she arrives", (), True),
+        ("text the plumber I'm late", (), True),
+        ("text the landlord that rent is paid", (), True),
+        ("write to the team about the delay", (), True),
+        ("drop the team a line", (), True),
+        ("send the team the link", (), True),
+        ("tell Claude I'm running late", (), True),
+        ("let Claude know I'm late", (), True),
+        ("ask Claude if he can come", (), True),
+        ("manda pro Claude que eu atraso", (), True),
+        ("tell Alexa I'm late", (), True),
         # Not messages, though some words could name a chat app.
         ("open YouTube in Brave", (), False),
         ("abre o YouTube no Brave", ("Brave Browser",), False),
@@ -340,10 +384,158 @@ def test_dry_run_has_nothing_to_check():
         ("can you tell me the time", (), False),
         ("remind me to drink water", (), False),
         ("write to the file", (), False),
+        ("ask ChatGPT to summarize this page", (), False),
+        ("ask Siri to set a timer", (), False),
+        ("write to stdout", (), False),
+        ("let Docker know", (), False),
+        ("remind Chrome to update", (), False),
+        ("pede um Uber pra casa", (), False),
+        ("chama o Uber pra casa", (), False),
+        ("pede o almoço pra casa", (), False),
+        ("pede pra abrir o Chrome", (), False),
+        ("lembra de comprar pão", (), False),
+        ("lembra a senha do wifi", (), False),
+        ("deseja aplicar as mudanças para todos", (), False),
+        ("can you tell the time in Tokyo", (), False),
+        ("tell the difference between a and b", (), False),
+        ("ask Claude to summarize this page", (), False),
+        ("remind Alexa to turn off the lights", (), False),
+        ("lembra de comprar pão pra amanhã", (), False),
+        ("chama a função para validar o form", (), False),
+        ("manda pro Spotify essa música", (), False),
+        ("pede uma pizza pro almoço", (), False),
+        ("let the page load and know", (), False),
+        ("ping the server", (), False),
+        ("text the document to speech", (), False),
+        ("ask the question about pricing on the site", (), False),
+        ("avisa a impressora", (), False),
     ],
 )
 def test_message_tasks(task, apps, expected):
     assert is_messaging(task, apps) is expected
+
+
+# A review's 92 ways to ask for a message (Portuguese and English). Each is
+# a message task but "chama o Lucas" (it may be a phone call). Guards against
+# a fix for a false positive that drops a real message.
+MESSAGE_TASKS = """
+pede pro edgar trazer o carregador
+pede pro Edgar trazer o carregador
+pede pro oscar trazer o bolo
+pede pra ester comprar pão
+pede pro valdir passar aqui
+pede pro walter ligar
+pede pra jennifer mandar o arquivo
+pede pro roger confirmar
+pede pra Ana trazer o carregador
+pede pra mãe comprar pão
+pede pro meu irmão trazer o carregador
+pede pro pessoal trazer bebida
+pede pros meninos chegarem cedo
+pede pra galera confirmar presença
+chama o Lucas pra jantar
+chama a Ana pro cinema
+chama o pessoal pro churrasco
+chama a galera pra jogar
+chama o edgar pra jantar
+chama o Lucas
+chama a Ana no zap
+convida a Ana pra festa
+convida o Lucas para o aniversário
+convida o pessoal pra festa de sábado
+convida a turma pro churrasco
+deseja feliz aniversário pra Ana
+deseja boa sorte pro Lucas
+deseja parabéns pro edgar
+deseja feliz natal pra família
+lembra o Lucas de trazer o carregador
+lembra a Ana da reunião
+lembra o Lucas do dentista
+lembra a Ana sobre a reunião
+lembra o pessoal da reunião
+lembra o Lucas que tem reunião
+lembra pro Lucas trazer o carregador
+lembra a Ana de pagar o aluguel
+avisa a Ana que eu atraso
+avisa o pessoal que eu atraso
+avisa a galera
+agradece a Ana pelo presente
+agradece o Lucas
+agradece ao Lucas
+texta o Lucas
+texta a Ana dizendo que eu atraso
+tell the boss I'm late
+tell the team I'm late
+tell my boss I'm late
+let the team know I'm late
+let the boss know I'm late
+let everyone know I'm late
+let my wife know I'm late
+remind the team to submit the report
+ask the team if they are free
+text the plumber I'm late
+text the landlord that rent is paid
+notify the team that the build broke
+tell Claude I'm running late
+tell Alexa I'm late
+ask Claude if he can come
+let Claude know I'm late
+manda pro Claude que eu atraso
+tell Lucas the meeting moved
+tell Ana what time the meeting is
+tell Ana how to get here
+ask Ana what time she arrives
+ask Ana how she is
+ask Lucas when he arrives
+ask Lucas where he is
+write to the team about the delay
+write to mom that I'm late
+drop the team a line
+ping the team on Slack
+ping Lucas
+dm the group
+send Ana a message
+send the team a message
+send the team the link
+reply to Ana
+reply to the group
+responde a Ana
+diz pra Ana que eu atraso
+fala pra Ana que eu atraso
+conta pra Ana que eu passei
+pergunta pro Lucas se ele vem
+pergunta pra Ana que horas ela chega
+escreve pro Lucas
+envia pro Lucas o link
+manda o link pro Lucas
+manda pro grupo da família
+manda pro Lucas a localização
+Lucas, avisa ele que eu atraso
+""".strip().splitlines()
+
+
+@pytest.mark.parametrize("task", [t for t in MESSAGE_TASKS if t != "chama o Lucas"])
+def test_the_usual_ways_to_ask_for_a_message_are_message_tasks(task):
+    assert is_messaging(task)
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "manda " * 4000,
+        "let " + "a " * 5000 + "x",
+        "ask " + "Ana " * 5000,
+        "pede " + "x " * 10000 + "pra",
+        ", can you " * 5000,
+        "tell " + "a-" * 20000,
+        "write to " + "a'" * 20000,
+        "lembra o " + "Lucas " * 5000,
+    ],
+)
+def test_long_requests_are_read_quickly(text):
+    t0 = time.perf_counter()
+    is_messaging(text, [text])
+    assert time.perf_counter() - t0 < 1.0
 
 
 def test_message_words_are_whole_words():
@@ -533,6 +725,17 @@ def test_typing_by_id_into_a_message_box_named_after_research_after_a_row_click_
         ("AXTextField", ["Type a message", "search"], False),
         ("AXTextField", ["Mensagem para Pesquisa de Campo"], False),
         ("AXTextField", ["Research notes"], False),  # does not start with the word
+        ("AXTextField", ["Search"], True),
+        ("AXTextField", ["Pesquisar"], True),
+        ("AXTextField", ["Search or start new chat"], True),
+        ("AXTextField", ["searchField"], True),
+        ("AXTextField", ["Search (⌘K)"], True),
+        # The word must stand alone: names of people, groups and other fields.
+        ("AXTextField", ["Busca Pé"], False),
+        ("AXTextField", ["Procurador Silva"], False),
+        ("AXTextField", ["Pesquisa de Campo"], False),
+        ("AXTextField", ["Searching for Lucas"], False),
+        ("AXTextField", ["Procurar destinatário"], False),
         ("AXTextField", [], False),
         ("AXButton", ["Search"], False),
         (None, ["Search"], False),
@@ -542,6 +745,36 @@ def test_what_counts_as_a_search_field(role, names, expected):
     assert is_search_field(role, names) is expected
     if role is not None:
         assert _observed_flag(role, names) is expected
+
+
+@pytest.mark.parametrize(
+    "el, expected",
+    [
+        (dict(role="AXTextField", placeholder="Search"), "search"),
+        (dict(role="AXTextField", help="Search"), "text"),  # a tooltip is not the field's name
+        (dict(role="AXTextField", ancestor="Search"), "text"),  # nor is a named group around it
+        (dict(role="AXTextField", title="Pesquisar", help="Message Lucas"), "search"),
+        (dict(role="AXTextArea", title="Search"), "text"),
+        (dict(role="AXRow", title="Search"), None),
+    ],
+)
+def test_a_field_is_a_search_field_by_its_own_names_in_the_table_and_the_sink_alike(el, expected):
+    from freefall.server.dispatch import _observed
+
+    assert field_kind(el) == expected
+    if expected is not None:
+        sink = _observed({"observed": {"via": "ax-focus", **el}})
+        assert (sink.get("search") == "1") is (expected == "search")
+
+
+def test_a_switcher_shortcut_then_a_name_and_return_holds_the_message():
+    # Slack's or Discord's cmd+k: the name runs, Return opens a chat, the message waits.
+    script = f'press cmd+k\ntype "Lucas Vieira"\npress return\ntype "{SENT}"\npress return\n'
+    brain, provider, backend = run([script, SEND])
+    result = asyncio.run(brain.run(TASK))
+    assert result.status == "done" and result.turns == 2
+    assert typed(backend) == ["Lucas Vieira", SENT] and returns(backend) == 2
+    assert f'type "{SENT}" (held: press return ran first' in contexts(provider)[1]
 
 
 def _observed_flag(role, names):
