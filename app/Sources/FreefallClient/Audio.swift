@@ -254,6 +254,9 @@ public final class MicStreamer {
     /// be opened again), after the audio so far was sent. Not called for `stop()`.
     public var onError: ((Error) -> Void)?
     public private(set) var running = false
+    /// True while the input reads 0 Hz and the streamer waits for it to
+    /// settle (no audio comes meanwhile).
+    public var waitingForInput: Bool { waitingSince != nil }
     /// Core Audio device to open; nil = the system default input.
     public var deviceID: UInt32?
 
@@ -504,9 +507,14 @@ public final class MicStreamer {
     /// the recording.
     func configurationChanged(_ changed: MicEngine) {
         guard running, changed === engine else { return }  // stopped, or an earlier engine
+        // Nothing tapped yet: `changed` is parked and was never started, and
+        // an engine keeps the input format it saw first. Read the input
+        // through a new engine instead: it is the one tapped if it reads a
+        // format, and is dropped (never tapped or started) if not.
+        let probe = tapped == nil ? prepare() : nil
         let format: AVAudioFormat
         do {
-            format = try Self.tapFormat(for: changed.micInput)
+            format = try Self.tapFormat(for: (probe ?? changed).micInput)
         } catch MicError.noInputFormat(let rate, let channels) {
             if waitingSince == nil {
                 NSLog("Freefall: microphone input reads %@ Hz %@ ch; waiting for it to settle", "\(rate)", "\(channels)")
@@ -523,19 +531,25 @@ public final class MicStreamer {
             if (try? changed.start()) != nil { endWait(); return }
         }
         guard spend(&rebuilds, limit: Self.maxRebuilds) else { fail(MicError.unstableInput); return }
-        let fresh = prepare()
+        let fresh: MicEngine
         let next: AVAudioFormat
-        do {
-            next = try Self.tapFormat(for: fresh.micInput)
-        } catch MicError.noInputFormat {
-            // The headset moved again: nothing was rebuilt. Keep the old
-            // engine and its observer, and wait.
-            rebuilds.removeLast()
-            wait(on: changed, for: Self.rebuildWindow)
-            return
-        } catch {
-            fail(error)
-            return
+        if let probe {
+            fresh = probe
+            next = format
+        } else {
+            fresh = prepare()
+            do {
+                next = try Self.tapFormat(for: fresh.micInput)
+            } catch MicError.noInputFormat {
+                // The headset moved again: nothing was rebuilt. Keep the old
+                // engine and its observer, and wait.
+                rebuilds.removeLast()
+                wait(on: changed, for: Self.rebuildWindow)
+                return
+            } catch {
+                fail(error)
+                return
+            }
         }
         // Close the old engine, and drop what its tap still hands over,
         // before the new one taps and starts. Nothing tapped yet (a start at
@@ -573,9 +587,13 @@ public final class MicStreamer {
     func recheck(_ waiting: MicEngine, id: Int) {
         later(Self.recheckEvery) { [weak self, weak waiting] in
             guard let self, let waiting, self.waitID == id, self.waitingSince != nil else { return }
-            let hardware = waiting.micInput.inputFormat(forBus: 0)
-            if Self.usable(sampleRate: hardware.sampleRate, channels: hardware.channelCount) {
-                self.configurationChanged(waiting)
+            if self.tapped == nil {
+                self.configurationChanged(waiting)  // parked: it reads through a new engine
+            } else {
+                let hardware = waiting.micInput.inputFormat(forBus: 0)
+                if Self.usable(sampleRate: hardware.sampleRate, channels: hardware.channelCount) {
+                    self.configurationChanged(waiting)
+                }
             }
             guard self.waitID == id, let since = self.waitingSince else { return }  // the wait ended
             if self.now() - since >= self.waitLimit {

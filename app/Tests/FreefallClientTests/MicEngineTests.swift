@@ -23,6 +23,9 @@ final class FakeHardware {
     /// When set, each hardware read takes the next format from here instead
     /// of `format` (the last one stays).
     var reads: [AVAudioFormat] = []
+    /// When set, each engine keeps reading the format it read first, as an
+    /// AVAudioEngine that is not restarted may.
+    var snapshots = false
     /// Checks MicStreamer scheduled with `later`, not yet run.
     var checks: [() -> Void] = []
 
@@ -62,7 +65,12 @@ final class FakeInput: MicInput {
 
     init(_ engine: FakeEngine) { self.engine = engine }
 
-    func inputFormat(forBus bus: AVAudioNodeBus) -> AVAudioFormat { engine.hardware.format(for: engine.device) }
+    func inputFormat(forBus bus: AVAudioNodeBus) -> AVAudioFormat {
+        if engine.hardware.snapshots, let first = engine.firstRead { return first }
+        let f = engine.hardware.format(for: engine.device)
+        if engine.firstRead == nil { engine.firstRead = f }
+        return f
+    }
     func outputFormat(forBus bus: AVAudioNodeBus) -> AVAudioFormat { engine.hardware.staleClient ?? inputFormat(forBus: bus) }
 
     func installTap(onBus bus: AVAudioNodeBus, bufferSize: AVAudioFrameCount, format: AVAudioFormat?,
@@ -90,6 +98,7 @@ final class FakeEngine: MicEngine {
     var isRunning = false
     var device: UInt32?
     var starts = 0
+    var firstRead: AVAudioFormat?
 
     init(_ hardware: FakeHardware, number: Int = 0) {
         self.hardware = hardware
@@ -282,6 +291,39 @@ final class FakeEngine: MicEngine {
         #expect(second !== first && mic.engine === second && second.isRunning && mic.tapped?.sampleRate == 24_000)
         #expect(mic.converter !== earlier)  // the recording's first tap gets a new converter
         #expect(hw.checks.isEmpty && mic.waitingSince == nil)
+    }
+
+    @Test func aParkedEngineIsReadThroughANewOne() throws {
+        // A parked engine was never started and may keep the 0 Hz it read
+        // first: the settled input is read through a new engine, which is
+        // then the one tapped. Engines made only to read are never tapped or
+        // started, and nothing keeps them.
+        final class Weak { weak var engine: FakeEngine?; init(_ e: FakeEngine) { engine = e } }
+        let hw = FakeHardware(Self.zero)
+        hw.snapshots = true
+        let mic = streamer(hw)
+        var made: [Weak] = []
+        mic.makeEngine = { [unowned hw] in
+            let e = FakeEngine(hw)
+            made.append(Weak(e))
+            return e
+        }
+        var t = 0.0
+        mic.now = { t }
+        var errors = 0
+        mic.onError = { _ in errors += 1 }
+        try mic.start()
+        #expect(mic.running && mic.tapped == nil && made.count == 1)
+        t += MicStreamer.recheckEvery
+        hw.runChecks()  // still 0 Hz
+        #expect(mic.engine === made[0].engine && hw.checks.count == 1 && made.count == 2 && made[1].engine == nil)
+        hw.format = Self.hfp  // the headset settled
+        t += MicStreamer.recheckEvery
+        hw.runChecks()
+        #expect(errors == 0 && mic.running && mic.tapped?.sampleRate == 24_000 && hw.checks.isEmpty)
+        #expect(made.count == 3 && mic.engine === made[2].engine && made[2].engine?.isRunning == true)
+        #expect(made[0].engine == nil && made[1].engine == nil)
+        #expect(hw.log == ["removeTap 0", "stop 0", "tap 0", "start 0"])  // the parked one closed; one tap, one start
     }
 
     @Test func startAtZeroHzThatNeverSettlesSaysSo() throws {
