@@ -433,6 +433,7 @@ final class AppState: ObservableObject {
         Theme.Buddy.speed = cursorSpeed  // didSet does not run in init
         overlay.drawing.setVisibleToModel(drawingsVisible)
         if !drawingOn { overlay.drawing.store.setPaused(true) }
+        mic.onError = { [weak self] _ in self?.microphoneStopped() }
     }
 
     /// macOS's own shortcut table and enabled keyboards (read-only preferences).
@@ -964,6 +965,20 @@ final class AppState: ObservableObject {
         listening = false
         session?.endAudio()
         overlay.model.set(state: .thinking)
+    }
+
+    /// The microphone stopped by itself while recording (its input kept
+    /// changing, or did not come back). End the press or Live, so nothing
+    /// shows Listening with a dead microphone; the audio so far was sent.
+    func microphoneStopped() {
+        if live {
+            setLive(false)
+        } else if listening {
+            listening = false
+            session?.endAudio()
+        }
+        overlay.model.setMicLevel(0)
+        overlay.model.showError("Microphone unavailable")
     }
 
     // MARK: - Companion: microphone, answer, memory

@@ -155,7 +155,7 @@ import Testing
     @Test func aChangeOnAStoppedStreamerIsIgnored() {
         let mic = MicStreamer()
         mic.configurationChanged(AVAudioEngine())  // a late notification after stop
-        #expect(!mic.running && mic.engine == nil && mic.rebuilds.isEmpty)
+        #expect(!mic.running && mic.engine == nil && mic.rebuilds.isEmpty && mic.restarts.isEmpty)
         mic.stop()  // not running: nothing to flush, nothing sent
     }
 }
