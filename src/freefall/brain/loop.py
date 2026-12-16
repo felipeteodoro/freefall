@@ -14,10 +14,11 @@ import re
 import sys
 import time
 from dataclasses import dataclass, field, replace
-from typing import Callable, TextIO, Protocol
+from typing import Callable, Iterable, TextIO, Protocol
 
 from ..act.events import HeldState, OSEvent
 from ..act.executor import ExecResult
+from ..act.keys import MODIFIERS
 from ..act.mapping import Mapping
 from ..clock import ActionTiming, SessionClock
 from .. import draw
@@ -33,6 +34,7 @@ from ..commands import (
     Rejected,
     coordinate_space,
     element_name,
+    element_names,
     element_describe,
     parse_line,
     quote,
@@ -42,13 +44,21 @@ from ..decide.base import Decider
 from ..open_links import SCHEME
 from ..providers.base import Message, Provider, ReplyCutOff
 from ..redact import error_text
-from ..safety.gate import AX_FOCUS_FAILED, FOCUS_KEYS, MODIFIER_KEYS, SafetyGate, Verdict, leaves_field_at
+from ..safety.gate import (
+    AX_FOCUS_FAILED,
+    FOCUS_KEYS,
+    MODIFIER_KEYS,
+    SafetyGate,
+    Verdict,
+    has_line_break,
+    leaves_field_at,
+)
 from ..safety.killswitch import KillSwitch
 from ..tasks import TaskStore
 from ..telemetry import Telemetry
 from ..types import Frame
 from ..platforms import resolve_platform
-from .prompt import build_context, system_prompt
+from .prompt import MESSAGING_HINT, build_context, system_prompt
 from .stream_guard import StreamGuard
 
 DEICTIC = re.compile(r"\b(this|that|these|those|here|there|it)\b", re.I)
@@ -97,6 +107,177 @@ REPEATED_STEPS = "skipped a third attempt at the same steps"
 # second means the limit is too low for this task, or the model keeps
 # stopping.
 MAX_CUT_OFFS = 2
+
+# Chat target check (fork problem 4). Asked to message one person on
+# WhatsApp, the planner clicked another chat in the list by its pixel
+# position, then typed and pressed Return in the same turn: both were planned
+# on the screenshot from before the click. In a message task, a line that
+# types or sends (`types_or_sends`) does not run after a line of the same turn
+# that may have opened another chat (`may_switch_chat`); it and the rest of
+# the turn are held, and the planner checks the chat on the next screenshot.
+# Only typing, pasting or Return into a field known to be a search field
+# still runs: it sends no message (Return there opens a result: a switch).
+#
+# A message task: a chat app named in the task, or an app or page the run
+# opened, or the app the client says it works in; or message words in the
+# task (English and Portuguese; "manda pro Lucas", "avisa o Lucas"). Words
+# that also name other things count only in context: "no Teams", not
+# "football teams"; "pelo zap", not "o vídeo do Zap".
+_IN_APP = r"(?:no|na|pelo|pela|num|via|on|in|using|open|abr[ae]\w*)(?:\s+o)?"
+CHAT_APPS = re.compile(
+    r"whats\s*app|\bwpp\b|\bzap\s*zap\b|\bwa\.me\b|telegram|\bt\.me/|imessage|\bslack\b|discord|messenger"
+    r"|wechat|skype|microsoft\s+teams"
+    rf"|\b(?:{_IN_APP}|um|mand\w*|envi\w*|pr[oa]s?)\s+(?:zap|whats)\b|\b(?:zap|whats)\s+(?:pr[oa]s?|para|do|da)\b"
+    rf"|\b{_IN_APP}\s+(?:teams|signal|messages|mensagens)\b|\b(?:messages|mensagens)\s+app\b|\bapp\s+(?:de\s+)?mensagens\b",
+    re.I,
+)
+# An app name or a page the run opened, or the app the client works in.
+CHAT_APP_NAMES = re.compile(
+    r"whats\s*app|\bwa\.me\b|telegram|\bt\.me/|\bsignal\b|imessage|\bmessages\b|\bmensagens\b|\bslack\b|discord"
+    r"|\bteams\b|messenger|wechat|skype",
+    re.I,
+)
+# "manda ... pro Lucas": up to five words between the verb and the person, who
+# is not "mim" nor a printer, server, e-mail, GitHub or the like.
+_PERSON = (
+    r"(?!mim\b|me\b|(?:[oa]s?\s+)?(?:impress\w*|servidor\w*|nuvem|lixeira|pasta|drive|disco|e-?mail|github|gitlab"
+    r"|site|terminal|computador|pc|mac|celular)\b)"
+)
+_TO = rf"(?:pr[oa]s?|para|ao|aos|à)\s+{_PERSON}"
+_GAP = r"(?:\S+\s+){0,5}?"
+_START = r"(?:^|[,.;:!?]\s*|\b(?:and|e|please|pls)\s+|\b(?:can|could|would|will)\s+you\s+(?:please\s+)?)"
+# Someone's name: a word, not a host ("ping google.com"), a number or "me".
+_NAME = r"(?!(?:me|us|you|it|him|her|them|localhost)\b)[^\W\d_][\w'-]*(?=\s|$|[,.;:!?](?:\s|$))"
+MESSAGE_WORDS = re.compile(
+    r"\b(?<!error\s)(?<!commit\s)(?<!warning\s)(?<!log\s)messag\w*\b"
+    r"(?!\s+(?:in|from|of|on)\s+(?:the\s+)?(?:\w+\s+)?(?:logs?|console|terminal|output)\b)"
+    r"|\b(?:msgs?|dms?|repl(?:y|ies)|respond\w*|recados?|conversas?)\b|\bmensage(?:m|ns)\b(?!\s+de\s+erro)"
+    r"|\b(?:mand\w*|envi\w*|escrev\w*|diz(?:er|e)?|diga|fal(?:a|e|ar)|pergunt\w*|cont(?:e|ar)|ped\w*|cham\w*"
+    rf"|convid\w*|desej\w*|lembr\w*)\s+{_GAP}{_TO}"
+    rf"|\bconta\s+{_GAP}(?:pr[oa]s?|ao|à)\s+{_PERSON}"
+    rf"|\bfal(?:a|e|ar)\s+com\s+(?!mim\b)|\b(?:avis|lembr)(?:a|e|ar|em)\s+(?:[oa]s?|pr[oa]s?|para|ao|à)\s+{_PERSON}"
+    rf"|{_START}(?:text|tell|ping|dm|message)\s+{_NAME}"
+    rf"|{_START}send\s+{_NAME}\s+(?:a|an|the|my|this|that|some|our)\b"
+    rf"|{_START}let\s+(?:{_NAME}\s+){{1,3}}?know\b"
+    rf"|{_START}(?:ask|remind)\s+(?:{_NAME}\s+){{1,3}}?(?:if|whether|to|about|that|of)\b"
+    rf"|{_START}write\s+(?:a\s+(?:message|note)\s+)?to\s+(?!(?:the|a|an|this|that|my|disk|file)\b){_NAME}",
+    re.I,
+)
+# A search field by its name: the name starts with a search word ("Search or
+# start a new chat", "Pesquisar..."), and no name speaks of a message. Slack
+# and Discord name a message box after its channel or person ("Message
+# #research", "Mensagem para Pesquisa de Campo"): never a search field.
+SEARCH_NAME = re.compile(r"^\s*(?:search|pesquis|busca|procur)", re.I)
+MESSAGE_NAME = re.compile(r"messag|mensag|mensaje|type\s+a|digit|escrev|write", re.I)
+# Only one-line fields can be search fields: a message box is a text area.
+ONE_LINE_ROLES = frozenset({"AXTextField", "AXComboBox", "combobox"})
+# Keys that only edit text or change nothing on screen, with or without
+# modifiers (option+left, cmd+delete).
+QUIET_KEYS = frozenset(
+    {"delete", "forwarddelete", "left", "right", "space", "capslock", "volumeup", "volumedown", "mute"}
+)
+# Shortcuts that edit (select all, copy, cut, paste, undo, bold) or only put
+# the keyboard in a text field (a new tab's address bar, find, a new chat's
+# or a switcher's search): typing after them opens no chat. Cmd with one of
+# these letters (or cmd+shift+z, redo), or control+a, c, x, v or z (editing
+# on a PC). Shift or option alone with a character types it.
+QUIET_CMD = frozenset("acxzvbiutlfnk")
+QUIET_CONTROL = frozenset("acxvz")
+TYPING_CHORDS = (frozenset(), frozenset({"shift"}), frozenset({"option"}), frozenset({"shift", "option"}))
+
+
+def is_messaging(task: str, apps: Iterable[str] = ()) -> bool:
+    """Is this a message to someone? A chat app or message words in `task`,
+    or a chat app or chat web page among `apps` (what the run opened, the app
+    it works in)."""
+    return bool(
+        MESSAGE_WORDS.search(task) or CHAT_APPS.search(task) or any(a and CHAT_APP_NAMES.search(a) for a in apps)
+    )
+
+
+def _chord(keys: set[str]) -> frozenset[str]:
+    """The modifiers among `keys`, the right-hand ones as the left."""
+    return frozenset(k.removeprefix("right") for k in keys & MODIFIERS)
+
+
+def _types_char(key: str, chord: frozenset[str]) -> bool:
+    """A character or space, alone or with shift or option: it types."""
+    return (len(key) == 1 or key == "space") and chord in TYPING_CHORDS
+
+
+def may_switch_chat(cmd: Command) -> bool:
+    """A line after which another chat may be open: a click or press on
+    anything (a chat in the list, a contact, a search result), an `open`,
+    typing a line break (Return in a search field opens a result), and any
+    key or shortcut pressed or held but those that only edit or type text
+    (`QUIET_KEYS`, `QUIET_CMD`, `QUIET_CONTROL`, `TYPING_CHORDS`): Return,
+    Tab, arrows, Home, cmd+1, cmd+], cmd+shift+t and the like move through a
+    list or between chats."""
+    v, a = cmd.verb, cmd.args
+    if v in ("click", "double", "drag", "el_press", "el_focus", "open"):
+        return True
+    if v in ("type", "el_type"):
+        return has_line_break(a["text"])
+    if v == "hold":
+        key = a.get("key", "")
+        return key == "mouse" or not (key in MODIFIERS or key in QUIET_KEYS or len(key) == 1)
+    if v != "press":
+        return False
+    keys = set(a["keys"])
+    chord = _chord(keys)
+    for k in keys - MODIFIERS:
+        if k in QUIET_KEYS or _types_char(k, chord):
+            continue
+        if len(k) == 1 and (
+            (chord == {"cmd"} and k in QUIET_CMD)
+            or (chord == {"cmd", "shift"} and k == "z")
+            or (chord == {"control"} and k in QUIET_CONTROL)
+        ):
+            continue
+        return True
+    return False
+
+
+def types_or_sends(cmd: Command) -> bool:
+    """A line that puts text where the keyboard is, or sends it: typing,
+    pasting, a character or space pressed or held (alone, or with shift or
+    option), Return (in a chat's message box Return sends)."""
+    v, a = cmd.verb, cmd.args
+    if v in ("type", "el_type"):
+        return True
+    if v == "press":
+        keys = set(a["keys"])
+        base, chord = keys - MODIFIERS, _chord(keys)
+        if "return" in keys or ("v" in base and chord & {"cmd", "control"}):
+            return True
+        return len(base) == 1 and _types_char(next(iter(base)), chord)
+    if v == "hold":
+        key = a.get("key", "")
+        return key == "return" or _types_char(key, frozenset())
+    return False
+
+
+def is_search_field(role: str | None, names: Iterable[str]) -> bool:
+    """A search field: its role says so (AXSearchField), or a one-line text
+    field whose name starts with a search word while none of its names
+    speaks of a message (`SEARCH_NAME`, `MESSAGE_NAME`). A text area never
+    is: chat apps' message boxes are text areas named after the chat."""
+    if role == "AXSearchField":
+        return True
+    names = [n for n in names if isinstance(n, str)]
+    return (
+        role in ONE_LINE_ROLES
+        and any(SEARCH_NAME.match(n) for n in names)
+        and not any(MESSAGE_NAME.search(n) for n in names)
+    )
+
+
+def field_kind(el: dict) -> str | None:
+    """The kind of text field `el` is: search (`is_search_field`), text (any
+    other: a message box), or None."""
+    if el.get("role") not in TEXT_ROLES:
+        return None
+    return "search" if is_search_field(el.get("role"), element_names(el)) else "text"
 
 
 def moves_focus(cmd: Command) -> bool:
@@ -388,6 +569,20 @@ class Brain:
         self._restarted: str | None = None
         # Told to act through its functions (TEXT_INSTEAD_OF_ACTING); cleared by a turn that acts.
         self._text_nudged = False
+        # Chat target check (`_holds_for_chat`), on in planner runs that act
+        # (`_run`). Not in dry-run and guide mode, and not for direct command
+        # batches (`raw`: MCP act, Live act, Insert), whose lines are not
+        # planned in turns: nothing there waits for a newer screenshot. The
+        # line of this turn after which another chat may be open, the line
+        # held because it would type or send after it, whether keyboard focus
+        # is in a search field (a line of this turn put it there), what the
+        # run opened, and the app this turn works in.
+        self._chat_check = False
+        self._chat_switch: Command | None = None
+        self._chat_held: str | None = None
+        self._search_focus = False
+        self._opens: list[str] = []
+        self._turn_app: str | None = None
 
     # ------------------------------------------------------------------ utils
     def _log(self, type_: str, **fields) -> None:
@@ -507,8 +702,15 @@ class Brain:
         but never for the move back and release that let go of the mouse.
         Every mode: True for a line that starts steps the planner was told not
         to run again (`_restarts_warned_steps`) and the rest of its turn; the
-        run then ends (`_after_repeat`). Pure: callers ask twice per line."""
+        run then ends (`_after_repeat`). A message task: True for a line that
+        would type or send after a line of the same turn that may have opened
+        another chat (`_holds_for_chat`), and for the rest of its turn except
+        releases. Pure: callers ask twice per line."""
         if not self._releasing and (self._restarted is not None or self._restarts_warned_steps(cmd)):
+            return True
+        if not self._releasing and (
+            (self._chat_held is not None and cmd.verb != "release") or self._holds_for_chat(cmd)
+        ):
             return True
         if (
             self.cfg.background
@@ -545,6 +747,33 @@ class Brain:
             if cmd.verb in MUTATING:
                 self._repeat_blocked.append("type [redacted]" if cmd.verb in ("type", "el_type") else cmd.as_written)
             self.confirmed.append(f"{cmd.as_written} (skipped: the same steps already ran twice)")
+            self._finish_timing(timing)
+            return
+        if self._chat_held is not None or self._holds_for_chat(cmd):
+            # Typing or sending planned before a click that may have opened
+            # another chat: neither this line nor the rest of its turn runs.
+            # The next turn's screenshot shows which chat is open.
+            timing.extra["chat_held"] = True
+            if self._chat_held is not None:
+                self.confirmed.append(f"{cmd.as_written} (skipped: an earlier line was held)")
+                self._finish_timing(timing)
+                return
+            self._chat_held = cmd.as_written
+            switch = self._chat_switch
+            after = switch.as_written if switch is not None else "a click"
+            under = self._under(switch) if switch is not None else ""
+            on = f" (on {under})" if under else ""
+            self.confirmed.append(f"{cmd.as_written} (held: {after} ran first in this turn; its chat was not checked)")
+            self.feedback.append(
+                f"{cmd.as_written} and the rest of that turn did not run: {after}{on} ran first in the same turn "
+                "and may have opened another chat, which you had not seen. Read the name in the header of the chat "
+                'open in this screenshot. If it is the person or group the user named, write note "chat: <that '
+                'name>", then type and send without clicking anything first: a click there holds the typing after '
+                "it again. If another chat is open, open the right one and end the turn; never type in someone else's "
+                "chat."
+            )
+            self.print(f"  HELD {cmd.raw}: it would type or send after {after} in the same turn")
+            self._log("chat_held", verb=cmd.verb, after=switch.verb if switch is not None else "")
             self._finish_timing(timing)
             return
         if not self.cfg.guide:
@@ -695,6 +924,76 @@ class Brain:
             return ""
         el = self._hit(cmd.args["x"], cmd.args["y"])
         return element_describe(el) if el else ""
+
+    # ------------------------------------------------------------ chat target
+    def _messaging(self) -> bool:
+        """Is this run a message to someone (`is_messaging`): its task, what
+        it opened, or the app this turn works in."""
+        return is_messaging(getattr(self, "task", "") or "", [*self._opens, self._turn_app or ""])
+
+    def _holds_for_chat(self, cmd: Command) -> bool:
+        """True for a line that would type or send in a message task after a
+        line of this same turn that may have opened another chat: it was
+        planned on the screenshot from before that line, so nothing has
+        checked which chat it would land in. Not for a line that only types
+        into a search field, or opens a result from it (`_into_search`):
+        that sends no message. Pure."""
+        return (
+            self._chat_check
+            and self._chat_switch is not None
+            and types_or_sends(cmd)
+            and self._messaging()
+            and not self._into_search(cmd)
+        )
+
+    def _into_search(self, cmd: Command) -> bool:
+        """`type #N` into a search field, or typing, pasting or Return while
+        a line of this turn put keyboard focus in one (`_search_focus`).
+        Return or a typed line break opens a result there: a chat switch."""
+        if cmd.verb == "el_type":
+            el = cmd.args.get("element")
+            return isinstance(el, dict) and field_kind(el) == "search"
+        if not self._search_focus:
+            return False
+        if cmd.verb == "type":
+            return True
+        keys = set(cmd.args["keys"]) if cmd.verb == "press" else set()
+        return keys == {"return"} or keys in ({"cmd", "v"}, {"control", "v"})
+
+    def _focused_field(self, cmd: Command, res: ExecResult) -> str | None:
+        """The kind of text field (`field_kind`) the line put keyboard focus
+        in, which opens no chat: `press #N`, `focus #N` or `type #N` on one,
+        or a click on one, as this turn's element table or the client's
+        result (`via` ax-focus on a text role) says. None for anything else."""
+        if cmd.verb in ("el_press", "el_focus", "el_type"):
+            el = cmd.args.get("element")
+            return field_kind(el) if isinstance(el, dict) else None
+        if cmd.verb != "click" or "x" not in cmd.args:
+            return None
+        el = self._hit(cmd.args["x"], cmd.args["y"])
+        if el is not None:
+            return field_kind(el)
+        obs = res.observed
+        if obs.get("via") != "ax-focus" or obs.get("role") not in TEXT_ROLES:
+            return None
+        # The sink sets `search` by is_search_field; never on a text area.
+        one_line = obs.get("role") in ONE_LINE_ROLES
+        return "search" if obs.get("role") == "AXSearchField" or (obs.get("search") and one_line) else "text"
+
+    def _note_chat_switch(self, cmd: Command, res: ExecResult) -> None:
+        """After a line ran: remember it when another chat may be open now
+        (`may_switch_chat`), unless it only put keyboard focus in a text
+        field; and whether focus is in a search field now. A click on a spot
+        clicked before counts every time: the list may have moved, and the
+        first click there may be the one that opened the wrong chat."""
+        kind = self._focused_field(cmd, res)
+        if kind is not None:
+            self._search_focus = kind == "search"
+            if not (cmd.verb == "el_type" and may_switch_chat(cmd)):
+                return
+        if may_switch_chat(cmd):
+            self._chat_switch = cmd
+            self._search_focus = False
 
     def client_focus(self) -> dict | None:
         """The element with keyboard focus as the client last reported it
@@ -1122,6 +1421,9 @@ class Brain:
         if cmd.verb == "open" and res.error is None:
             # A URL names a resource, not the browser or mail app that handles it.
             self._opened = None if SCHEME.match(cmd.args["text"].strip()) else cmd.args["text"]
+            self._opens = (self._opens + [cmd.args["text"]])[-8:]
+        if res.error is None:
+            self._note_chat_switch(cmd, res)
         if res.error:
             timing.extra["error"] = res.error
             self._not_run(cmd)
@@ -1323,6 +1625,10 @@ class Brain:
             )
         cursor_px = self._cursor_px(frame)
         a = self.tasks.get(self.note_task_id) if self.note_task_id is not None else self.tasks.active()
+        self._turn_app = self.notes_app()  # asked once per turn: notes and the chat check read it
+        hints = self.hints
+        if self._chat_check and self._messaging():
+            hints = hints + [MESSAGING_HINT]
         parts = dict(
             task=self.task,
             frame=frame,
@@ -1335,18 +1641,18 @@ class Brain:
             notes=self.tasks.notes(a.id) if a and a.status != "done" else [],  # notes(None) includes every task
             transcript=self.transcript,
             cursor_px=cursor_px,
-            hints=self.hints,
+            hints=hints,
             dry_run=self.cfg.dry_run,
             space=self.space,
             elements=table.lines(self.space) if table else None,
             elements_truncated=bool(table and table.truncated),
             guide=self.cfg.guide,
-            app_notes=self.app_notes.for_app(self.notes_app()) if self.app_notes else None,
+            app_notes=self.app_notes.for_app(self._turn_app) if self.app_notes else None,
         )
         context = build_context(**parts)
         # Private hints (the user's memory) and per-app notes reach the model but never the run log.
         logged = build_context(
-            **{**parts, "hints": [h for h in self.hints if h not in self.private_hints], "app_notes": None}
+            **{**parts, "hints": [h for h in hints if h not in self.private_hints], "app_notes": None}
         )
         self.feedback = []
         images = list(frames) + self.extra_images
@@ -1959,6 +2265,8 @@ class Brain:
 
     async def _run(self, task: str) -> RunResult:
         self.task = task
+        # Dry-run sends nothing and its screenshot never changes: no chat to check.
+        self._chat_check = not self.cfg.dry_run and not self.cfg.guide
         start = self.clock.now()
         if self.tasks.active() is None:
             if self.note_task_id is None:
@@ -1997,6 +2305,7 @@ class Brain:
             if (
                 self._turn_mutated
                 and not self._refused_turn  # let the planner act on the refusal before judging completion
+                and self._chat_held is None  # nor on a message it was stopped from typing or sending
                 and not self._stroke_capped  # a drawing cut at the stroke limit is not finished
                 and not self._cut_off  # nor a reply that stopped before its last line
                 and self.cfg.early_done_threshold is not None
@@ -2014,6 +2323,11 @@ class Brain:
             self._turn_verbs = set()
             self._turn_actions, self._repeat_blocked = [], []
             self._restarted = None
+            # This turn's screenshot is taken after the last turn's lines ran
+            # and the screen reacted (`_settle`): it shows the chat they left
+            # open.
+            self._chat_switch = self._chat_held = None
+            self._search_focus = False
             changes0 = getattr(self.ring, "changes", None)
             self._model_failed, self._cut_off = False, ""
             turn_task = asyncio.create_task(self._turn(turn))
