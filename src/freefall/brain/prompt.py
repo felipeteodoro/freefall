@@ -151,6 +151,23 @@ BACKGROUND_HINT = (
     "what you cannot see."
 )
 
+# Fork problem 4: asked to message one person on WhatsApp, the planner clicked
+# another chat in the list by its position, then typed and pressed Return in
+# the same turn. Said every turn of a message task (loop.is_messaging); the
+# brain also holds typing, pasting and Return that follow such a click in the
+# same turn (Brain._holds_for_chat), so the check happens on a screenshot
+# taken after the click.
+MESSAGING_HINT = (
+    "Messages: to open a chat, prefer the app's search (type the full name, then open the result with that exact "
+    "name) to guessing a row in a long list. Before you type or send, read the name at the top of the open chat "
+    "(its header) and check that it "
+    'is the person or group the user named; write that name first as note "chat: <the name in the header>". If '
+    "another chat is open, open the right one and type nothing there. A click on a chat, a contact or a search "
+    "result can open a different chat than you meant: end the turn after it and look. Typing, pasting or Return "
+    "after it in the same turn does not run. If you cannot see which chat is open, type nothing and tell the user "
+    'with say "...".'
+)
+
 GRID_NOTE = "coordinates are on a 0-1000 grid over the attached screenshot: 0 0 is top-left, 1000 1000 bottom-right"
 
 POINT_PROMPT = """

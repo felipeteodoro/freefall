@@ -214,6 +214,22 @@ def scripted(spec: str | None) -> bool:
     return (spec or "").partition(":")[0].strip().lower() in SCRIPTED_VENDORS
 
 
+def _observed(reply) -> dict[str, str]:
+    """How the client says it ran a line (its result's `observed`): `via`
+    (ax-focus: a click focused a text field) and the element's `role`. The
+    brain reads these two only (Brain._focuses_field); the element's name and
+    value stay out."""
+    obs = reply.get("observed") if isinstance(reply, dict) else None
+    if not isinstance(obs, dict):
+        return {}
+    out = {}
+    for k in ("via", "role"):
+        v = _clean_text(obs.get(k))
+        if v:
+            out[k] = v[:64]
+    return out
+
+
 class WireSink(Executor):
     def __init__(self, session, scripted=False):
         super().__init__(DryRunBackend(), session.clock)
@@ -303,7 +319,7 @@ class WireSink(Executor):
         client_t = (
             float(at) if isinstance(at, (int, float)) and not isinstance(at, bool) and math.isfinite(at) else None
         )
-        return ExecResult(cmd, posted_t=s.clock.now(), posted_client_t=client_t)
+        return ExecResult(cmd, posted_t=s.clock.now(), posted_client_t=client_t, observed=_observed(reply))
 
 
 # Client refusals the planner can work around. Nothing was posted for any of

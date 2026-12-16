@@ -1,0 +1,364 @@
+"""Typing and sending in a chat wait for a look at the chat (fork problem 4).
+
+Seen live in Background mode with the Gemini planner: asked to message
+"Lucas Vieira" on WhatsApp, the planner clicked another chat in the list by
+its pixel position (whole-screen capture sends no element table), then typed
+the message and pressed Return in the same turn. Both lines were planned on
+the screenshot from before the click, so nothing checked which chat they
+would land in.
+
+Now, in a message task, a line that types, pastes or presses Return does not
+run after a line of the same turn that may have opened another chat (a click
+or press on anything, an `open`, Return or arrows in a list). It and the rest
+of the turn are held; the next turn's screenshot shows which chat is open,
+and the planner is told to read its header and name it before typing. A click
+that only focused a text field (the element table, or the client's result,
+says so) and a click on a spot clicked in an earlier turn do not count.
+
+No model or OS input: the fake planner and the dry-run backend, as in
+test_brain; the last test runs a session over a local test socket.
+"""
+
+import asyncio
+import json
+
+import pytest
+
+from freefall.act.executor import ExecResult
+from freefall.brain.loop import MESSAGE_WORDS, is_messaging, may_switch_chat, types_or_sends
+from freefall.brain.prompt import MESSAGING_HINT
+from freefall.commands import parse_line
+from freefall.decide.fake import FakeDecider
+from freefall.elements import ElementStore, parse_table
+from test_brain import _live, _screen_moves_after_each_action, make
+
+TASK = "manda uma mensagem pro Lucas Vieira no WhatsApp dizendo que chego às 10"
+SENT = "chego às 10"
+# The chat row the planner clicked, then the message and Return in the same turn.
+CLICK_AND_SEND = f'click 200 300\ntype "{SENT}"\npress return\n'
+# What it writes once it has seen the chat: the name in the header, then the message.
+SEND = f'note "chat: Lucas Vieira"\ntype "{SENT}"\npress return\ndone "sent"\n'
+
+
+def run(scripts, task=TASK, **cfg):
+    brain, provider, backend, _ = _live(
+        scripts,
+        decider=FakeDecider({"risk": 0, "step_done": 0.9}),
+        early_done_threshold=None,
+        **{"background": True, "app_client": True, **cfg},
+    )
+    _screen_moves_after_each_action(brain)
+    return brain, provider, backend
+
+
+def typed(backend):
+    return [e.text for e in backend.posted if e.kind == "unicode"]
+
+
+def returns(backend):
+    return sum(e.kind == "key_down" and e.key == "return" for e in backend.posted)
+
+
+def clicks(backend):
+    return sum(e.kind == "mouse_down" for e in backend.posted)
+
+
+def contexts(provider):
+    return [c["messages"][1].content for c in provider.calls]
+
+
+def test_a_message_typed_right_after_clicking_a_chat_waits_for_a_look_at_that_chat():
+    brain, provider, backend = run([CLICK_AND_SEND, SEND])
+    result = asyncio.run(brain.run(TASK))
+    assert result.status == "done" and result.turns == 2
+    # Typed and sent once, in the turn that saw the chat; never in the click's turn.
+    assert typed(backend) == [SENT] and returns(backend) == 1 and clicks(backend) == 1
+    second = contexts(provider)[1]
+    assert f'type "{SENT}" (held: click 200 300 ran first in this turn; its chat was not checked)' in second
+    assert "press return (skipped: an earlier line was held)" in second
+    assert "click 200 300 (ok)" in second
+    assert "Read the name in the header of the chat open in this screenshot" in second
+    assert 'write note "chat: <that name>"' in second
+    # The planner is told on every turn of a message task, before it clicks.
+    assert all(MESSAGING_HINT in c for c in contexts(provider))
+
+
+def test_the_turn_after_a_wrong_chat_can_open_the_right_one_and_is_held_again():
+    other_row = f'click 200 380\ntype "{SENT}"\npress return\n'
+    brain, provider, backend = run([CLICK_AND_SEND, other_row, SEND])
+    result = asyncio.run(brain.run(TASK))
+    assert result.status == "done" and result.turns == 3
+    assert typed(backend) == [SENT] and returns(backend) == 1 and clicks(backend) == 2
+    assert "(held: click 200 380 ran first" in contexts(provider)[2]
+
+
+def test_lines_after_the_held_one_never_run_except_a_release():
+    script = f'hold shift\nclick 200 300\ntype "{SENT}"\nsay "sent"\nrelease shift\ndone "sent"\n'
+    brain, provider, backend = run([script, 'done "sent"\n'])
+    result = asyncio.run(brain.run(TASK))
+    assert typed(backend) == [] and brain.said == []  # no "sent" for a message that never went
+    assert any(e.kind == "key_up" and e.key == "shift" for e in backend.posted)  # let go all the same
+    # The held turn's done does not count: the run went on to another turn.
+    assert result.status == "done" and result.turns == 2
+    assert 'done "sent" (skipped: an earlier line was held)' in contexts(provider)[1]
+
+
+def test_clicking_the_same_spot_again_after_seeing_it_types():
+    # Without an element table or the client's word, a click in the message box
+    # counts like a click on a chat. Seen once, clicking it again types.
+    box = f'click 640 760\ntype "{SENT}"\npress return\n'
+    nearby = f'click 650 765\ntype "{SENT}"\npress return\ndone "sent"\n'
+    brain, provider, backend = run([box, nearby])
+    result = asyncio.run(brain.run(TASK))
+    assert result.status == "done" and result.turns == 2
+    assert typed(backend) == [SENT] and returns(backend) == 1
+
+
+def test_a_click_the_client_says_focused_a_text_field_does_not_hold_typing():
+    brain, provider, backend = run([f'click 640 760\ntype "{SENT}"\npress return\ndone "sent"\n'])
+    execute = brain.executor.execute
+
+    async def focusing(cmd, frame):
+        res = await execute(cmd, frame)
+        if cmd.verb == "click":
+            res.observed = {"via": "ax-focus", "role": "AXTextArea"}  # the message box took focus
+        return res
+
+    brain.executor.execute = focusing
+    result = asyncio.run(brain.run(TASK))
+    assert result.status == "done" and result.turns == 1
+    assert typed(backend) == [SENT] and returns(backend) == 1
+
+
+def test_a_click_the_client_says_pressed_something_holds_typing():
+    brain, provider, backend = run([CLICK_AND_SEND, SEND])
+    execute = brain.executor.execute
+
+    async def pressing(cmd, frame):
+        res = await execute(cmd, frame)
+        res.observed = {"via": "ax-press", "role": "AXButton"}
+        return res
+
+    brain.executor.execute = pressing
+    asyncio.run(brain.run(TASK))
+    assert typed(backend) == [SENT] and "(held: click 200 300" in contexts(provider)[1]
+
+
+W, H = 1280, 831  # test_brain's frame
+ROW = dict(n=1, role="AXRow", title="Lucas Silva", x=0, y=270, w=420, h=60)
+BOX = dict(n=2, role="AXTextArea", placeholder="Type a message", x=440, y=740, w=800, h=40)
+
+
+def with_table(brain):
+    store = ElementStore()
+    # A read newer than any frame of the test, so every turn lists it.
+    store.put(parse_table(dict(table="t1", frame_seq=1 << 20, frame=[W, H], elements=[ROW, BOX])))
+    brain.elements = store
+
+
+def test_with_an_element_table_the_held_line_names_what_the_click_hit():
+    brain, provider, backend = run([CLICK_AND_SEND, SEND])
+    with_table(brain)
+    asyncio.run(brain.run(TASK))
+    assert typed(backend) == [SENT]
+    assert 'click 200 300 (on row "Lucas Silva") ran first in the same turn' in contexts(provider)[1]
+
+
+@pytest.mark.parametrize(
+    "first, held",
+    [
+        (f'press #1\ntype #2 "{SENT}"\npress return\ndone "sent"\n', True),  # pressed the chat row
+        (f'click 840 760\ntype "{SENT}"\npress return\ndone "sent"\n', False),  # clicked into the message box
+        (f'press #2\ntype "{SENT}"\npress return\ndone "sent"\n', False),  # pressed the message box
+        (f'type #2 "{SENT}"\npress return\ndone "sent"\n', False),  # typed straight into it
+    ],
+)
+def test_with_an_element_table_only_lines_that_may_open_a_chat_hold_typing(first, held):
+    brain, provider, backend = run([first, SEND])
+    with_table(brain)
+    ran = []
+    execute = brain.executor.execute
+
+    async def client(cmd, frame):
+        # The app client acts on element ids; the local executor cannot.
+        res = ExecResult(cmd, posted_t=brain.clock.now()) if cmd.verb.startswith("el_") else await execute(cmd, frame)
+        ran.append(cmd.raw)
+        return res
+
+    brain.executor.execute = client
+    result = asyncio.run(brain.run(TASK))
+    assert result.status == "done" and result.turns == (2 if held else 1)
+    assert sum(SENT in line for line in ran) == 1 and ran.count("press return") == 1
+
+
+def test_return_that_opens_a_search_result_holds_the_message_after_it():
+    script = f'type "Lucas Vieira"\npress return\ntype "{SENT}"\npress return\n'
+    brain, provider, backend = run([script, SEND])
+    result = asyncio.run(brain.run(TASK))
+    assert result.status == "done" and result.turns == 2
+    assert typed(backend) == ["Lucas Vieira", SENT] and returns(backend) == 2
+    assert f'type "{SENT}" (held: press return ran first' in contexts(provider)[1]
+
+
+def test_opening_a_chat_app_makes_any_task_a_message_task():
+    # The request names no app and no message word; the planner opened WhatsApp.
+    script = f'open "WhatsApp"\nclick 200 300\ntype "{SENT}"\npress return\n'
+    brain, provider, backend = run([script, SEND], task="diz pro Lucas que chego às 10")
+    result = asyncio.run(brain.run("diz pro Lucas que chego às 10"))
+    assert result.status == "done" and typed(backend) == [SENT] and returns(backend) == 1
+    assert MESSAGING_HINT not in contexts(provider)[0] and MESSAGING_HINT in contexts(provider)[1]
+
+
+def test_the_app_the_client_works_in_makes_a_message_task():
+    brain, provider, backend = run([CLICK_AND_SEND, SEND])
+    brain.notes_app = lambda: "WhatsApp"
+    asyncio.run(brain.run("diz pro Lucas que chego às 10"))
+    assert typed(backend) == [SENT] and returns(backend) == 1
+
+
+def test_other_tasks_still_click_type_and_press_return_in_one_turn():
+    script = 'click 640 120\ntype "cats"\npress return\ndone "searched"\n'
+    brain, provider, backend = run([script])
+    result = asyncio.run(brain.run("search for cats in Brave"))
+    assert result.status == "done" and result.turns == 1 and typed(backend) == ["cats"]
+    assert MESSAGING_HINT not in contexts(provider)[0]
+
+
+def test_dry_run_has_nothing_to_check():
+    brain, provider, backend, _ = make(
+        [CLICK_AND_SEND + 'done "sent"\n'], decider=FakeDecider({"risk": 0, "step_done": 0.9})
+    )
+    result = asyncio.run(brain.run(TASK))
+    assert result.turns == 1 and "held" not in " ".join(brain.confirmed)
+    assert MESSAGING_HINT not in contexts(provider)[0]
+
+
+@pytest.mark.parametrize(
+    "task, apps, expected",
+    [
+        (TASK, (), True),
+        ("send Ana the report on Slack", (), True),
+        ("reply to Bob", (), True),
+        ("responde o Lucas", (), True),
+        ("manda pro Lucas que chego às 10", (), True),
+        ("escreve para a Ana", (), True),
+        ("manda um zap pra Ana", (), True),
+        ("diz pro Lucas que chego às 10", ("https://web.whatsapp.com",), True),
+        ("diz pro Lucas que chego às 10", ("Messages",), True),
+        ("open YouTube in Brave", (), False),
+        ("abre o YouTube no Brave", ("Brave Browser",), False),
+        ("ask chat.openai.com for a recipe", (), False),
+        ("tell me the weather", (), False),
+    ],
+)
+def test_message_tasks(task, apps, expected):
+    assert is_messaging(task, apps) is expected
+
+
+def test_message_words_are_whole_words():
+    assert not MESSAGE_WORDS.search("redirect the replicas")
+
+
+@pytest.mark.parametrize(
+    "line, switches, enters",
+    [
+        ("click 10 10", True, False),
+        ("double 10 10", True, False),
+        ('open "WhatsApp"', True, False),
+        ("press return", True, True),
+        ("press down", True, False),
+        ("press tab", True, False),
+        ("press cmd+return", True, True),
+        ("press cmd+v", False, True),
+        ("press shift+return", True, True),
+        ('type "oi"', False, True),
+        ("press cmd+a", False, False),
+        ("press backspace", False, False),
+        ("press cmd+t", False, False),
+        ("scroll 10 10 0 300", False, False),
+        ("wait 500", False, False),
+        ("hold return", False, True),
+    ],
+)
+def test_lines_that_switch_chats_and_lines_that_type_or_send(line, switches, enters):
+    cmd = parse_line(line, width=W, height=H)
+    assert may_switch_chat(cmd) is switches and types_or_sends(cmd) is enters
+
+
+# ------------------------------------------------- the server sink's result
+class Session:
+    """The parts of server.session.Session that WireSink.execute uses."""
+
+    def __init__(self, brain, reply):
+        self.mode, self.local, self.cmd_id = "background", False, "c_000000000001"
+        self.clock, self.ring = brain.clock, brain.ring
+        self.acted, self.action_times = [], []
+        self.reply = reply
+
+    def validate_mode(self, mode):
+        pass
+
+    async def label(self, value):
+        pass
+
+    async def request(self, key, kind, timeout, **data):
+        return self.reply
+
+
+def test_the_sink_keeps_only_how_the_client_ran_a_line_and_the_role():
+    from freefall.server.dispatch import WireSink
+
+    brain, _, _ = run([SEND])
+    reply = {
+        "ok": True,
+        "at": 1.0,
+        "observed": {"via": "ax-focus", "role": "AXTextArea", "title": "Lucas Vieira", "value": "draft"},
+    }
+    sink = WireSink(Session(brain, reply))
+    res = asyncio.run(sink.execute(parse_line("click 10 10", width=W, height=H), brain.ring.newest()))
+    assert res.error is None and res.observed == {"via": "ax-focus", "role": "AXTextArea"}
+    for odd in (None, "x", {"via": 3}, {"observed": []}):
+        sink = WireSink(Session(brain, {"ok": True, "observed": odd}))
+        res = asyncio.run(sink.execute(parse_line("click 10 10", width=W, height=H), brain.ring.newest()))
+        assert res.error is None and res.observed == {}
+
+
+# ------------------------------------------------------------ in a session
+def test_in_a_session_held_lines_never_reach_the_app_and_the_task_goes_on(monkeypatch):
+    """The app is the client: the held lines get no command id and are never
+    sent, the task is not stopped, and the next turn types once."""
+    from freefall.providers.fake import FakeProvider
+    from test_elements import client
+    from test_server import send
+
+    monkeypatch.setenv("FREEFALL_FAKE_ANSWERS", json.dumps({"risk": 0.4, "step_done": 1.0}))
+    planner = FakeProvider(script=[f'click 20 30\ntype "{SENT}"\npress return\n', SEND])
+    monkeypatch.setattr("freefall.server.session.get_provider", lambda *_: planner)
+    ran, asked = [], []
+
+    async def go():
+        async with client(decider="fake") as (ws, _):
+            await send(ws, "input.text.append", text=TASK)
+            async with asyncio.timeout(8):
+                while True:
+                    event = json.loads(await ws.recv())
+                    kind, data = event["type"], event["data"]
+                    if kind == "computer.commands":
+                        for c in data["cmds"]:
+                            ran.append(c["line"])
+                            result = dict(cmd_id=c["cmd_id"], at=1, ok=True)
+                            await send(ws, "computer.command.results", results=[result])
+                    elif kind == "confirm.request":
+                        asked.append(data["summary"])
+                        # The user lets the message be typed and declines the send.
+                        approved = not data["summary"].startswith("press return")
+                        await send(ws, "confirm.reply", confirm_id=data["confirm_id"], approved=approved)
+                    elif kind == "task.updated" and data.get("state") in ("done", "failed", "stopped", "cancelled"):
+                        return
+
+    asyncio.run(go())
+    assert len(planner.calls) == 2
+    assert "(held: click 20 30 ran first" in planner.calls[1]["messages"][1].content
+    # Only the click went out in the first turn; the message once, in the second.
+    assert ran == ["click 20 30", 'note "chat: Lucas Vieira"', f'type "{SENT}"']
+    assert sum(a.startswith("press return") for a in asked) == 1
