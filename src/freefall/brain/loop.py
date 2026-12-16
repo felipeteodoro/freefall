@@ -347,6 +347,10 @@ class Brain:
         self._stroke_capped = False
         self._opened: str | None = None  # name of the last `open "..."` that ran
         self.said: list[str] = []  # say lines, in order (guide answers, follow-up context)
+        # Text of the type and el_type lines this brain planned or was handed,
+        # run or not: a task that does not finish keeps it out of the
+        # session's history (server/session.py without_typed).
+        self.typed: set[str] = set()
         # Verbs this turn ran (refused and denied lines included): a turn of
         # only say (and note/task) lines is a question to the user.
         self._turn_verbs: set[str] = set()
@@ -499,6 +503,10 @@ class Brain:
         ):
             return True
         return self.cfg.guide and cmd.verb not in GUIDE_VERBS
+
+    def _note_typed(self, cmd: Command) -> None:
+        if cmd.verb in ("type", "el_type"):
+            self.typed.add(cmd.args["text"])
 
     def _not_run(self, cmd: Command) -> None:
         """A line that did not run (refused, skipped, denied or failed) was
@@ -931,6 +939,7 @@ class Brain:
     ) -> None:
         """Gate and run one line. `plan` is the `_plan(cmd)` the caller made
         for `assessment`; a fast line checked again gets the same keywords."""
+        self._note_typed(cmd)
         if self._stopping():
             self._not_run(cmd)
             self.confirmed.append(f"{cmd.as_written} (skipped: interrupted)")
@@ -1405,6 +1414,7 @@ class Brain:
                     self.feedback.append(f"rejected {p.raw!r}: {p.reason}")
                     self._log("rejected", raw=p.raw, reason=p.reason)
                     continue
+                self._note_typed(p)  # also when a stop skips it before dispatch
                 n_cmds += 1
                 t = ActionTiming(
                     turn=turn,
