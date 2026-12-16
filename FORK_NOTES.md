@@ -10,9 +10,21 @@ local). Atualizado a cada rodada de trabalho.
 | Branch | O que é | Estado |
 |---|---|---|
 | `main` | igual ao `main` do projeto original (b015caa) | intocado |
-| `felipe/dev` | integração do fork: só entra o que passou em revisão e testes | este arquivo |
-| `fix/mic-hardware-format` | correção do microfone em 24 kHz (problema 1) | em revisão |
-| `integrate/upstream-prs` | PRs do projeto original aprovados na triagem | em revisão |
+| `felipe/dev` | integração do fork: só entra o que passou em revisão e testes | **use este** |
+| `fix/mic-hardware-format` | correção do microfone em 24 kHz (problema 1) | revisado ("ship"), no `felipe/dev` |
+| `integrate/upstream-prs` | 8 PRs do projeto original aprovados na triagem | revisado ("ship"), no `felipe/dev` |
+
+## Rodada 1: resultado (16/12, ~03:15)
+
+- **Microfone:** um engine novo a cada gravação, o tap no formato real do hardware (24 kHz no AirPods), recusa formatos impossíveis com um erro Swift em vez de travar, e trata a troca de perfil do Bluetooth no meio da fala. O revisor confirmou que o log "Format mismatch: input hw 24000, client 48000" bate com a causa.
+- **8 PRs integrados**, um commit cada (`Apply upstream PR #N`). O revisor de segurança comparou cada commit com o PR original linha por linha: nada de rede, telemetria, chaves ou CI.
+- **Testes no `felipe/dev`** (fora do sandbox): Swift 471/471 passando; Python suíte completa passando (`pytest -x`, código de saída 0).
+- **Pendências apontadas pelos revisores** (para a rodada 3):
+  - nenhum teste pega a linha exata do fix do mic (mutação passou);
+  - interfaces multicanal com layout "Unknown" podem perder o mapeamento de canal;
+  - a troca de perfil no meio da fala desiste rápido demais (sem nova tentativa);
+  - o #770 transforma uma resposta cortada do Gemini em erro que encerra a tarefa (com `max_tokens` 600 isso pode acontecer); melhor descartar só a linha cortada;
+  - o #812 não tem expiração para "app aberto pendente".
 
 ## Problemas observados (16/12/2026)
 
