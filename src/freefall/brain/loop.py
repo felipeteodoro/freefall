@@ -40,7 +40,7 @@ from ..commands import (
 from ..decide import base as dq
 from ..decide.base import Decider
 from ..open_links import SCHEME
-from ..providers.base import Message, Provider
+from ..providers.base import Message, Provider, ReplyCutOff
 from ..redact import error_text
 from ..safety.gate import AX_FOCUS_FAILED, FOCUS_KEYS, MODIFIER_KEYS, SafetyGate, Verdict, leaves_field_at
 from ..safety.killswitch import KillSwitch
@@ -81,6 +81,11 @@ ENTERS = frozenset({"type", "el_type", "open"})
 # RunResult.error of a run that ended before steps it had already run twice
 # started a third time (server/session.py words it for the user).
 REPEATED_STEPS = "skipped a third attempt at the same steps"
+# Replies cut off in a row (ReplyCutOff: at max_tokens, or another early
+# stop) that end the run: the model is told after the first and continues; a
+# second means the limit is too low for this task, or the model keeps
+# stopping.
+MAX_CUT_OFFS = 2
 
 
 def moves_focus(cmd: Command) -> bool:
@@ -329,6 +334,8 @@ class Brain:
         self._hold: asyncio.Event | None = None  # set = the next turn's commands may run
         self._turn_mutated = False
         self._model_failed = False  # the last turn ended because the model call failed
+        self._cut_off = ""  # why the last turn's reply stopped early (ReplyCutOff.reason), "" = it did not
+        self._cut_offs = 0  # turns in a row whose reply was cut off
         self.last_point = None  # PointResult of the last `point` line
         self._inspected = False  # guide: this turn asked to inspect, so another turn follows
         self._showed = False  # guide: this turn had a line that was not refused
@@ -341,6 +348,10 @@ class Brain:
         self._stroke_capped = False
         self._opened: str | None = None  # name of the last `open "..."` that ran
         self.said: list[str] = []  # say lines, in order (guide answers, follow-up context)
+        # Text of the type and el_type lines this brain planned or was handed,
+        # run or not: a task that does not finish keeps it out of the
+        # session's history (server/session.py without_typed).
+        self.typed: set[str] = set()
         # Verbs this turn ran (refused and denied lines included): a turn of
         # only say (and note/task) lines is a question to the user.
         self._turn_verbs: set[str] = set()
@@ -493,6 +504,10 @@ class Brain:
         ):
             return True
         return self.cfg.guide and cmd.verb not in GUIDE_VERBS
+
+    def _note_typed(self, cmd: Command) -> None:
+        if cmd.verb in ("type", "el_type"):
+            self.typed.add(cmd.args["text"])
 
     def _not_run(self, cmd: Command) -> None:
         """A line that did not run (refused, skipped, denied or failed) was
@@ -925,6 +940,7 @@ class Brain:
     ) -> None:
         """Gate and run one line. `plan` is the `_plan(cmd)` the caller made
         for `assessment`; a fast line checked again gets the same keywords."""
+        self._note_typed(cmd)
         if self._stopping():
             self._not_run(cmd)
             self.confirmed.append(f"{cmd.as_written} (skipped: interrupted)")
@@ -1399,6 +1415,7 @@ class Brain:
                     self.feedback.append(f"rejected {p.raw!r}: {p.reason}")
                     self._log("rejected", raw=p.raw, reason=p.reason)
                     continue
+                self._note_typed(p)  # also when a stop skips it before dispatch
                 n_cmds += 1
                 t = ActionTiming(
                     turn=turn,
@@ -1420,43 +1437,78 @@ class Brain:
                     done_queued = True
 
         guard = StreamGuard()
+        cut_off = False
         try:
-            async for raw_chunk in stream:
-                now = self.clock.now()
-                if self.killswitch.stopped or self.interrupted.is_set():
-                    stopped = True
-                    break
-                # Each part of the reply once, in order: a repeated or
-                # reordered chunk, or a retried reply, never runs a line twice.
-                chunk = guard.feed(raw_chunk)
-                if guard.diverged is not None:
-                    self.print(f"reply not trusted: {guard.diverged}; stopping this turn")
-                    self._log("stream_diverged", turn=turn, why=guard.diverged)
-                    self.feedback.append(
-                        "Your reply started over with different lines after some had already run. "
-                        "Look at the new screenshot and plan from there."
+            try:
+                async for raw_chunk in stream:
+                    now = self.clock.now()
+                    if self.killswitch.stopped or self.interrupted.is_set():
+                        stopped = True
+                        break
+                    # Each part of the reply once, in order: a repeated or
+                    # reordered chunk, or a retried reply, never runs a line twice.
+                    chunk = guard.feed(raw_chunk)
+                    if guard.diverged is not None:
+                        self.print(f"reply not trusted: {guard.diverged}; stopping this turn")
+                        self._log("stream_diverged", turn=turn, why=guard.diverged)
+                        self.feedback.append(
+                            "Your reply started over with different lines after some had already run. "
+                            "Look at the new screenshot and plan from there."
+                        )
+                        stopped = True
+                        break
+                    if not chunk:
+                        continue
+                    text_parts.append(chunk)
+                    if line_start is None and chunk.strip():
+                        line_start = now
+                    if "\n" in chunk:
+                        parsed = parser.feed(chunk)
+                        handle(parsed, now, line_start)
+                        line_start = now if parser.buffer.strip() else None
+                    else:
+                        parser.feed(chunk)
+                else:
+                    if guard.missing:
+                        # A gap that was never filled: the lines after it never run.
+                        self.print(f"reply incomplete: {guard.missing} chunk(s) arrived after a gap that never filled")
+                        self._log("stream_gap", turn=turn, waiting=guard.missing)
+                        self.feedback.append("Part of your reply was lost in transit; the lines after it did not run.")
+                    else:
+                        handle(parser.flush(), self.clock.now(), line_start)
+            except ReplyCutOff as exc:
+                # The reply stopped before it ended (max_tokens, or another
+                # early stop). The lines it finished have run or are queued;
+                # its unfinished last line (`click 34` of `click 345 120`)
+                # never runs, and the model continues next turn. _run ends
+                # the task after MAX_CUT_OFFS in a row.
+                cut_off = True
+                self._cut_off = exc.reason or "unknown"
+                dropped = bool(parser.buffer.strip())
+                parser.buffer = ""
+                why = (
+                    f"cut off at the token limit ({self.cfg.max_tokens})"
+                    if self._cut_off == "max_tokens"
+                    else f"stopped before it ended ({self._cut_off})"
+                )
+                self.print(f"reply {why}" + ("; its unfinished last line did not run" if dropped else ""))
+                self._log(
+                    "reply_cut_off",
+                    turn=turn,
+                    reason=self._cut_off,
+                    max_tokens=self.cfg.max_tokens,
+                    dropped_line=dropped,
+                )
+                self.feedback.append(
+                    (
+                        "Your last reply was cut off at the output token limit"
+                        if self._cut_off == "max_tokens"
+                        else f"Your last reply stopped before it ended ({self._cut_off})"
                     )
-                    stopped = True
-                    break
-                if not chunk:
-                    continue
-                text_parts.append(chunk)
-                if line_start is None and chunk.strip():
-                    line_start = now
-                if "\n" in chunk:
-                    parsed = parser.feed(chunk)
-                    handle(parsed, now, line_start)
-                    line_start = now if parser.buffer.strip() else None
-                else:
-                    parser.feed(chunk)
-            else:
-                if guard.missing:
-                    # A gap that was never filled: the lines after it never run.
-                    self.print(f"reply incomplete: {guard.missing} chunk(s) arrived after a gap that never filled")
-                    self._log("stream_gap", turn=turn, waiting=guard.missing)
-                    self.feedback.append("Part of your reply was lost in transit; the lines after it did not run.")
-                else:
-                    handle(parser.flush(), self.clock.now(), line_start)
+                    + ("; its unfinished last line did not run" if dropped else "")
+                    + ". Confirmed commands shows what ran. Continue from the new screenshot with a short reply: "
+                    "command lines only, no prose."
+                )
             queue.put_nowait(None)
             await disp_task
         except (asyncio.CancelledError, Exception) as exc:
@@ -1500,7 +1552,7 @@ class Brain:
             reordered_chunks=guard.reordered,
             restarts=guard.restarts,
         )
-        if n_cmds == 0:
+        if n_cmds == 0 and not cut_off:  # a cut-off reply was already told to keep to command lines
             self.feedback.append("Your last reply had no valid command lines. Reply with commands only.")
             if parser.prose:
                 self.print(f"model prose (ignored): {parser.prose[-1][:160]!r}")
@@ -1861,6 +1913,7 @@ class Brain:
         await self.ground_target(utterance, self.ring.newest() or first)
         result = RunResult("max_turns")
         turn = 0
+        self._cut_offs = 0
         while turn < self.cfg.max_turns:
             if self.killswitch.stopped:
                 result.status = "stopped"
@@ -1885,6 +1938,7 @@ class Brain:
                 self._turn_mutated
                 and not self._refused_turn  # let the planner act on the refusal before judging completion
                 and not self._stroke_capped  # a drawing cut at the stroke limit is not finished
+                and not self._cut_off  # nor a reply that stopped before its last line
                 and self.cfg.early_done_threshold is not None
                 and self.decider is not None
                 and not self.cfg.dry_run
@@ -1901,7 +1955,7 @@ class Brain:
             self._turn_actions, self._repeat_blocked = [], []
             self._restarted = None
             changes0 = getattr(self.ring, "changes", None)
-            self._model_failed = False
+            self._model_failed, self._cut_off = False, ""
             turn_task = asyncio.create_task(self._turn(turn))
             if early is not None:
                 try:
@@ -1937,7 +1991,28 @@ class Brain:
             if self.killswitch.stopped:  # also when a line stopped it after the stream ended
                 result.status, result.summary = "stopped", self.killswitch.reason or "stopped"
                 break
-            if self.cfg.guide and self._showed and (self._done_summary is not None or not self._inspected):
+            # A reply cut off at max_tokens is unfinished: the model gets
+            # another turn to continue, so it neither answered (guide) nor
+            # asked. Lines after a `done` never run, so after one it is done.
+            cut_off = bool(self._cut_off) and self._done_summary is None
+            self._cut_offs = self._cut_offs + 1 if cut_off else 0
+            if self._cut_offs >= MAX_CUT_OFFS:
+                result.status = "error"
+                result.error = (
+                    f"{MAX_CUT_OFFS} replies in a row were cut off at the token limit "
+                    f"(max_tokens {self.cfg.max_tokens}); raise max_tokens"
+                    if self._cut_off == "max_tokens"
+                    else f"{MAX_CUT_OFFS} replies in a row stopped before they ended ({self._cut_off})"
+                )
+                result.failed_model = str(getattr(self.provider, "name", "") or "the model")[:80]
+                self._log("cut_off_again", turn=turn, reason=self._cut_off, max_tokens=self.cfg.max_tokens)
+                break
+            if (
+                not cut_off
+                and self.cfg.guide
+                and self._showed
+                and (self._done_summary is not None or not self._inspected)
+            ):
                 # Answered (or nothing more to look at): the user acts next.
                 # Nothing changed on screen, so there is nothing to verify.
                 # A turn whose lines were all refused gets another turn, with
@@ -1945,7 +2020,7 @@ class Brain:
                 result.status = "done"
                 result.summary = self._done_summary or " ".join(self.said[-2:]) or "answered"
                 break
-            if self._done_summary is None and self._asked():
+            if not cut_off and self._done_summary is None and self._asked():
                 # The model needs the user (the prompt says: use say). Another
                 # turn would only ask again on the same screen; the user
                 # answers with a new request.
