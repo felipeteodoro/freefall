@@ -153,6 +153,9 @@ pub struct AxFocus {
     /// The read started at least 1.2 s after `after_cmd` finished.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub settled: Option<bool>,
+    /// In web content (true), or outside it, such as an address bar (false).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub web: Option<bool>,
 }
 
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]

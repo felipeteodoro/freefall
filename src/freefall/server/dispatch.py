@@ -354,8 +354,9 @@ def recoverable(error, mode):
 # A confirmation nobody answered (Background mode): the line did not run.
 UNANSWERED_FEEDBACK = (
     "{line} did not run: it needed the user's OK and nobody answered the confirmation in time, so nothing was "
-    "approved. Do not do the same thing another way. If the task still needs it, check the screen and write "
-    "that line again so the user is asked again; otherwise tell the user with say what is waiting for them."
+    "approved. Until the user answers, every checked line asks first. Do not do the same thing another way. If "
+    "the task still needs it, check the screen and write that line again so the user is asked again; otherwise "
+    "tell the user with say what is waiting for them."
 )
 
 
@@ -476,12 +477,24 @@ class SessionBrain(Brain):
             el["title"] = title
         if context:
             el["dialog"] = context
+        # Inside a web page (true), or app chrome such as the address bar
+        # (false). A settled read that could not tell counts as a page: it
+        # is the read a turn's Return may be checked against.
+        if isinstance(f.get("web"), bool):
+            el["web"] = f["web"]
+        elif f.get("settled") is True:
+            el["web"] = True
         return el
 
     def focus_settles(self):
         """The client marks its focus reports `settled` (session.py), so a
         fresh report of an unchanged focus arrives without a state change."""
         return getattr(self.executor.s, "focus_settles", False) is True
+
+    def _holds_back(self):
+        """A confirmation got no answer and none was approved since: every
+        line that needs a risk check asks (Brain._finalize)."""
+        return self._unanswered > 0
 
     async def _dispatch(self, cmd, timing, frame, assessment=None, plan=None):
         if cmd.verb == "point" or self.refuses(cmd):

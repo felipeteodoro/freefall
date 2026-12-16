@@ -203,6 +203,33 @@ FOCUS_KEYS = {"return", "space"}
 # when nothing names what has keyboard focus.
 UNKNOWN_FOCUS = "the focused element is unknown"
 SAFE_KEYS = {"up", "down", "left", "right", "tab", "escape", "pageup", "pagedown", "home", "end"}
+# Keys that move focus (or the selection) before a Return or Space pressed
+# with them in one chord: what that Return or Space presses is unknown.
+FOCUS_MOVING_KEYS = SAFE_KEYS
+# Return in one of these submits its one line (an address bar, a search box).
+# Anywhere else it may send a message (a chat's compose text area) or press
+# what has focus, so it asks whatever the score. A web page sets its own
+# controls' roles: a text field or combo box the client found in one (`web`
+# true) may be a compose box, so it asks too; a search field does not.
+# "field" and "combobox": the Rust clients' text field and combo box. They
+# send no focus report, so these come only from the element table (the
+# field the planner clicked or typed into), as before.
+SINGLE_LINE_ROLES = {"AXTextField", "AXSearchField", "AXComboBox", "field", "combobox"}
+PAGE_SAFE_RETURN_ROLES = {"AXSearchField"}
+# Space in one of these types a space, or scrolls the page. On anything else
+# (a button, a checkbox, a link, a row) it may press it, so it asks.
+# "field", "combobox" and "document": the Rust clients' text roles.
+SPACE_SAFE_ROLES = {
+    "AXTextField",
+    "AXSearchField",
+    "AXTextArea",
+    "AXComboBox",
+    "AXWebArea",
+    "AXScrollArea",
+    "field",
+    "combobox",
+    "document",
+}
 
 
 def is_focus_key(cmd: Command) -> bool:
@@ -223,6 +250,56 @@ CHORD_MODIFIERS = {"cmd", "control", "option"}
 
 def has_line_break(text: str) -> bool:
     return any(ch in LINE_BREAKS for ch in text)
+
+
+def presses_return(cmd: Command) -> bool:
+    """`press` or `hold` of Return (alone or in a chord), or typed text with a
+    line break: it submits, sends or presses whatever has focus."""
+    if cmd.verb == "press":
+        return "return" in cmd.args["keys"]
+    if cmd.verb == "hold":
+        return cmd.args.get("key") == "return"
+    return cmd.verb in TEXT_VERBS and has_line_break(cmd.args["text"])
+
+
+def focused_reason(el: dict) -> str:
+    """The floor that names the focused element. Its role and name are the
+    app's (a web page sets both), so the question says so."""
+    return f"the focused element is {element_describe(el)}, as the app names it"
+
+
+def focus_floor(cmd: Command, targets: Sequence[dict], held: Iterable[str] = ()) -> str:
+    """Why Space or Return reaching the focused element asks whatever the
+    score, or "". `targets`: the focused elements as the brain knows them
+    (the client's report, the element of the last `focus #N` / `type #N`);
+    `held`: keys held down. Wherever the focus comes from:
+    - a chord with a key that moves focus first (tab+return, down+space)
+      presses something unknown;
+    - Return with another key (shift+return in a field) or under a held
+      key, Return in anything but a single-line input, and Return in an
+      input the client found inside a web page may send or press it;
+    - Space on anything but a text input or a page may press it.
+    Element commands carry their own element and are not checked here."""
+    if not presses_focus(cmd) or command_element(cmd):
+        return ""
+    if cmd.verb == "press":
+        keys = set(cmd.args["keys"])
+    elif cmd.verb == "hold":
+        keys = {cmd.args.get("key")}
+    else:
+        keys = set()
+    others = {_unside(k) for k in (keys - FOCUS_KEYS) | set(held)} - {"mouse"}
+    if others & FOCUS_MOVING_KEYS:
+        return UNKNOWN_FOCUS
+    sends = presses_return(cmd)
+    for el in targets:
+        role = str(el.get("role") or "")
+        in_page = el.get("web") is True and role not in PAGE_SAFE_RETURN_ROLES
+        if sends and (others or role not in SINGLE_LINE_ROLES or in_page):
+            return focused_reason(el)
+        if not sends and role not in SPACE_SAFE_ROLES:
+            return focused_reason(el)
+    return ""
 
 
 def presses_focus(cmd: Command) -> bool:
@@ -722,7 +799,7 @@ class SafetyGate:
             if why is not None:
                 return Verdict("allow", f"fast path: {why}", None, 0.0, "fast path", fast=True)
             score, ms, backend = await self.risk(cmd, frame, context, under, targets)
-            floor = self.floor(cmd, under, targets)
+            floor = self.floor(cmd, under, targets) or focus_floor(cmd, targets, self.held_keys(held))
             if not floor and presses_focus(cmd) and not command_element(cmd) and not targets and not under:
                 floor = UNKNOWN_FOCUS
             if not floor and cmd.verb in TEXT_VERBS and _tab_then_press(cmd.args["text"]):

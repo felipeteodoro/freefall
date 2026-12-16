@@ -103,9 +103,10 @@ public enum AXSearch {
 
     /// The focused element of the app AX may read (`app(target:bound:)`):
     /// its role, name (title, description, placeholder, help, else its
-    /// nearest named ancestor) and the dialog around it. Never a value.
+    /// nearest named ancestor), the dialog around it, and whether it is in
+    /// web content (`ElementContext.inWebContent`). Never a value.
     /// Call it off the main thread: an app that hangs answers late.
-    public static func focus(of a: NSRunningApplication?) -> (role: String, title: String, context: String)? {
+    public static func focus(of a: NSRunningApplication?) -> (role: String, title: String, context: String, web: Bool?)? {
         guard let a else { return nil }
         let root = AXNode.application(pid: a.processIdentifier)
         AXUIElementSetMessagingTimeout(root.element, 0.1)
@@ -114,19 +115,32 @@ public enum AXSearch {
         var title = ElementContext.name(title: f.title, label: f.label, placeholder: f.string("AXPlaceholderValue") ?? "",
                                         help: f.string(kAXHelpAttribute) ?? "")
         var context = ""
+        var ancestors: [String] = []
+        var reachedTop = false
         var p = f.parent
         var depth = 0
-        while let n = p, depth < 12, n.role != "AXApplication" {
+        // Name and dialog from the nearest 12 ancestors, as before; the walk
+        // goes on (role and parent only) until it meets a web area or the
+        // window, to tell a page's field from the app's own.
+        while let n = p, depth < ElementContext.focusWalkLimit {
+            let r = n.role
+            if r.isEmpty { break }  // no answer: web content unknown
+            if r == "AXApplication" { reachedTop = true; break }
             depth += 1
-            let own = n.title.isEmpty ? n.label : n.title
-            if title.isEmpty, n.role != "AXWindow", !own.isEmpty { title = String(own.prefix(ElementContext.nameLimit)) }
-            if context.isEmpty, ElementContext.isDialog(role: n.role, subrole: n.subrole, title: own) {
-                context = dialogText(n, title: own)
+            ancestors.append(r)
+            if depth <= 12, title.isEmpty || context.isEmpty {
+                let own = n.title.isEmpty ? n.label : n.title
+                if title.isEmpty, r != "AXWindow", !own.isEmpty { title = String(own.prefix(ElementContext.nameLimit)) }
+                if context.isEmpty, ElementContext.isDialog(role: r, subrole: n.subrole, title: own) {
+                    context = dialogText(n, title: own)
+                }
             }
-            if !title.isEmpty && !context.isEmpty { break }
+            if r == "AXWindow" { reachedTop = true; break }
+            let named = depth >= 12 || (!title.isEmpty && !context.isEmpty)
+            if named, ancestors.contains("AXWebArea") { break }
             p = n.parent
         }
-        return (role, title, context)
+        return (role, title, context, ElementContext.inWebContent(role: role, ancestors: ancestors, reachedTop: reachedTop))
     }
 
     /// The app's on-screen window rectangles in frame pixels (the same

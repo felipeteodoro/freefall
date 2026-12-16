@@ -423,19 +423,23 @@ public struct ClientState: Codable, Equatable, Sendable {
         /// The read started `ClientSession.focusSettleS` or more after that
         /// command finished (or before any ran): the app had time to move focus.
         public var settled: Bool?
+        /// The element is in web content (true), or the read reached its
+        /// window without passing a web area (false: an address bar, a native
+        /// control); nil when the read could not tell.
+        public var web: Bool?
     }
     public var held: [String]
     public var frontmost_app: String?
     public var pointer: Point
     public var ax_focus: Focus?
     public init(held: [String], frontmostApp: String?, pointerX: Double, pointerY: Double, axFocus: (role: String, title: String)? = nil,
-                focusContext: String? = nil, focusAfterCmd: String? = nil, focusSettled: Bool? = nil) {
+                focusContext: String? = nil, focusAfterCmd: String? = nil, focusSettled: Bool? = nil, focusWeb: Bool? = nil) {
         self.held = held
         self.frontmost_app = frontmostApp
         self.pointer = Point(x: pointerX, y: pointerY)
         let context = focusContext.flatMap { $0.trimmingCharacters(in: .whitespaces).isEmpty ? nil : $0 }
         self.ax_focus = axFocus.map { Focus(role: $0.role, title: $0.title, context: context, after_cmd: focusAfterCmd,
-                                            settled: focusSettled) }
+                                            settled: focusSettled, web: focusWeb) }
     }
 }
 

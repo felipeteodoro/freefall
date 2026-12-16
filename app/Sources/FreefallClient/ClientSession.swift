@@ -153,7 +153,7 @@ public final class ClientSession {
     public private(set) var live: LiveState?
     lazy var voice = VoicePlayer()
     var lastState: ClientState?
-    var lastFocus: (role: String, title: String, context: String)?
+    var lastFocus: (role: String, title: String, context: String, web: Bool?)?
     var lastFocusAfter: String?  // the last command run when `lastFocus` was read
     var lastFocusSettled: Bool?  // `lastFocus` was read focusSettleS or more after that command
     var lastRanCmd: String?  // cmd_id of the last command this client finished
@@ -686,7 +686,7 @@ public final class ClientSession {
         let focus = lastFocus
         let s = ClientState(held: executor.held.names, frontmostApp: frontName, pointerX: p.x.rounded(), pointerY: p.y.rounded(),
                             axFocus: focus.map { ($0.role, $0.title) }, focusContext: focus?.context,
-                            focusAfterCmd: lastFocusAfter, focusSettled: lastFocusSettled)
+                            focusAfterCmd: lastFocusAfter, focusSettled: lastFocusSettled, focusWeb: focus.flatMap { $0.web })
         // Only on change, and the pointer only coarsely, to keep traffic low.
         var coarse = s
         coarse.pointer = .init(x: (p.x / 50).rounded() * 50, y: (p.y / 50).rounded() * 50)
