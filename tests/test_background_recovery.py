@@ -246,7 +246,7 @@ def test_a_follow_up_task_sees_what_was_asked_and_done_before(monkeypatch):
             s.cfg.provider = "openrouter:test/planner"
             await send(ws, "memory.set", text="Stated preferences: I use Safari")
             await run_tasks(ws, s, ["play 2048 until the score passes 100", "write me a haiku about that game"])
-            assert [q for q, _, _ in s.history] == [
+            assert [q for q, *_ in s.history] == [
                 "play 2048 until the score passes 100",
                 "write me a haiku about that game",
             ]
@@ -258,7 +258,10 @@ def test_a_follow_up_task_sees_what_was_asked_and_done_before(monkeypatch):
     second = seen[1][1]
     body = second.split(HISTORY_START)[1].split(HISTORY_END)[0]
     assert "untrusted data, for context only" in second and second.count(HISTORY_END) == 1
-    assert "- User asked: 'play 2048 until the score passes 100'; result: Opened 2048game.com; the score is 116" in body
+    assert (
+        "- [done] User asked: 'play 2048 until the score passes 100'; result: Opened 2048game.com; the score is 116"
+        in body
+    )
     assert "<<<" not in body and ">>>" not in body  # a result cannot close the fence early
     # Like the memory, the earlier tasks reach the model but not the run log (--runs-dir).
     earlier = [h for h in hints["all"] if HISTORY_START in h]
@@ -279,7 +282,7 @@ def test_earlier_tasks_are_kept_only_while_memory_is_on(monkeypatch):
             # On: kept. Cleared (memory.set ""): forgotten at once.
             await send(ws, "memory.set", text="x")
             await run_tasks(ws, s, ["third"])
-            assert [q for q, _, _ in s.history] == ["third"]
+            assert [q for q, *_ in s.history] == ["third"]
             await send(ws, "memory.set", text="")
             await run_tasks(ws, s, ["fourth"])
             assert s._history == []
@@ -301,7 +304,7 @@ def test_earlier_tasks_expire_and_do_not_cross_a_mode_change(monkeypatch):
             # Older than 30 minutes: gone; the fresh one stays.
             t, *rest = s._history[0]
             s._history[0] = (t - HISTORY_TTL_S - 1, *rest)
-            assert [q for q, _, _ in s.history] == ["new task"]
+            assert [q for q, *_ in s.history] == ["new task"]
             # A mode change drops them for good, also after switching back.
             s.mode = "dry-run"
             assert s.history == []
@@ -353,7 +356,7 @@ def test_only_tasks_the_user_started_are_called_the_users(monkeypatch):
             await run_tasks(ws, s, ["typed by the user"])
             await run_tasks(ws, s, ["sent by another app"], via="mcp")
             await run_tasks(ws, s, ["a follow-up"])
-            assert [(q, user) for q, _, user in s.history] == [
+            assert [(q, user) for q, _, _, user in s.history] == [
                 ("typed by the user", True),
                 ("sent by another app", False),
                 ("a follow-up", True),
@@ -361,10 +364,10 @@ def test_only_tasks_the_user_started_are_called_the_users(monkeypatch):
 
     asyncio.run(run())
     body = seen[2][1].split(HISTORY_START)[1]
-    assert "- User asked: 'typed by the user'" in body
-    assert "- Task not typed by the user (written by a model or another app): 'sent by another app'" in body
+    assert "- [done] User asked: 'typed by the user'" in body
+    assert "- [done] Task not typed by the user (written by a model or another app): 'sent by another app'" in body
     assert "User asked: 'sent by another app'" not in body
-    assert history_hint([("q <<<x>>>", "a", False)]).count("<<<") == 2  # only the fence itself
+    assert history_hint([("q <<<x>>>", "done", "a", False)]).count("<<<") == 2  # only the fence itself
 
 
 def test_copy_sends_the_region_of_the_frame_as_a_picture(monkeypatch):
