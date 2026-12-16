@@ -72,6 +72,16 @@ STOPPED_BEFORE_SEND = "stopped_before_send"
 # "field" and "combobox": the roles the Rust clients (Windows, Linux) report.
 TEXT_ROLES = {"AXTextField", "AXTextArea", "AXSearchField", "AXComboBox", "field", "combobox"}
 
+# Lines that put text in or open something. Steps with one of them that run
+# again type the same text again or open another tab or window, so they are a
+# repeat even when something else on screen changed meanwhile (a blinking
+# caret, the pointer, a page loading behind another window): see
+# Brain._repeated_steps.
+ENTERS = frozenset({"type", "el_type", "open"})
+# RunResult.error of a run that ended before steps it had already run twice
+# started a third time (server/session.py words it for the user).
+REPEATED_STEPS = "skipped a third attempt at the same steps"
+
 
 def moves_focus(cmd: Command) -> bool:
     """A line after which keyboard focus may be somewhere else: the client's
@@ -345,6 +355,15 @@ class Brain:
         # right after an action: a video, a ticker, an animated ad.
         self._changing_areas: list[list[int]] = []
         self._repeat_blocked: list[str] = []  # display lines for the stuck result
+        # Repeated-steps guard, for blocks of two or more action lines (cmd+t,
+        # type the URL, Return): the action lines of the last two turns that
+        # acted, the action lines that enter text or open something, the
+        # blocks the planner was told not to run again, and the line of this
+        # turn that started one of those again (the run then ends as stuck).
+        self._recent_blocks: list[list[str]] = []
+        self._entering: set[str] = set()
+        self._warned_steps: list[list[str]] = []
+        self._restarted: str | None = None
 
     # ------------------------------------------------------------------ utils
     def _log(self, type_: str, **fields) -> None:
@@ -461,7 +480,12 @@ class Brain:
     def refuses(self, cmd: Command) -> bool:
         """Guide mode never acts: True for every line it does not allow.
         Background mode: True for global shortcuts and the rest of their turn,
-        but never for the move back and release that let go of the mouse."""
+        but never for the move back and release that let go of the mouse.
+        Every mode: True for a line that starts steps the planner was told not
+        to run again (`_restarts_warned_steps`) and the rest of its turn; the
+        run then ends (`_after_repeat`). Pure: callers ask twice per line."""
+        if not self._releasing and (self._restarted is not None or self._restarts_warned_steps(cmd)):
+            return True
         if (
             self.cfg.background
             and not self._releasing
@@ -482,6 +506,19 @@ class Brain:
             assessment.cancel()
         timing.dispatched_t = self.clock.now()
         timing.extra["verdict"] = "deny"
+        if self._restarted is not None or self._restarts_warned_steps(cmd):
+            # Steps that already ran twice, started a third time: neither this
+            # line nor the rest of its turn runs, and the run ends after it.
+            if self._restarted is None:
+                self._restarted = cmd.as_written
+                self.print(f"  SKIPPED {cmd.raw}: the same steps already ran twice")
+                self._log("repeat_steps_skipped", line=cmd.raw)
+            timing.extra["repeat_skipped"] = True
+            if cmd.verb in MUTATING:
+                self._repeat_blocked.append("type [redacted]" if cmd.verb in ("type", "el_type") else cmd.as_written)
+            self.confirmed.append(f"{cmd.as_written} (skipped: the same steps already ran twice)")
+            self._finish_timing(timing)
+            return
         if not self.cfg.guide:
             # Background: never a `done` from a turn whose plan could not run.
             if self._refused_turn:
@@ -1482,21 +1519,57 @@ class Brain:
         turns ran these same actions and this turn is starting a third copy."""
         i = len(self._turn_actions)
         self._turn_actions.append(cmd.as_written)
+        if cmd.verb in ENTERS:
+            self._entering.add(cmd.as_written)
         return self._repeat_streak >= 1 and self._turn_actions == self._prev_actions[: i + 1]
+
+    def _restarts_warned_steps(self, cmd: Command) -> bool:
+        """True for an action line that starts, anywhere in its turn, steps
+        the planner was told not to run again: they ran twice already."""
+        return cmd.verb in MUTATING and any(cmd.as_written == steps[0] for steps in self._warned_steps)
+
+    def _repeated_steps(self, acts: list[str], moved: bool) -> list[str] | None:
+        """The steps this turn ran that one of the last two turns that acted
+        also ran: two or more action lines, all of one turn's actions, found
+        in order in the other's (cmd+t, type the URL, Return, with or without
+        an `open` before them). None when there are none.
+
+        Steps that enter text or open something are a repeat whatever changed
+        on screen: in Background mode the app they went to may be behind other
+        windows, and a caret, the pointer or a video changes the screen
+        anyway. Other steps count only when the screen did not change: the same
+        scrolls that keep moving a page are progress."""
+        if len(acts) < 2:
+            return None
+        for prev in reversed(self._recent_blocks):
+            short, long_ = sorted((acts, prev), key=len)
+            if len(short) < 2 or not any(long_[i : i + len(short)] == short for i in range(len(long_))):
+                continue
+            if not moved or any(line in self._entering for line in short):
+                return list(short)
+        return None
 
     def _after_repeat(self, changes0: int | None, result: RunResult) -> bool:
         """After a turn: update the repeat streak, warn on the first repeat.
         True when the turn only tried to repeat itself again (every action
-        was skipped): the run is stuck. A repeat counts only when the screen
+        was skipped), or started steps it was told not to run again: the run
+        is stuck. A repeat of one turn's actions counts only when the screen
         did not change during the turn: the same click on a wizard's Next, or
         the same scroll down a page, that keeps changing the screen is making
-        progress, not stuck."""
+        progress, not stuck. Steps of two or more lines that ran in one of the
+        last two turns are judged by `_repeated_steps`."""
+        if self._restarted is not None:
+            result.status = "stuck"
+            result.error = (f"{REPEATED_STEPS}: " + "; ".join(self._repeat_blocked))[:300]
+            return True
         acts = self._turn_actions
         if not acts:
             return False  # a turn without actions (say, wait) neither repeats nor resets
         # Counted, not timed: a changed frame pushed during the turn can carry
         # the same clock reading as the turn's start where the clock is coarse.
         moved = changes0 is not None and getattr(self.ring, "changes", changes0) > changes0
+        steps = self._repeated_steps(acts, moved)
+        self._recent_blocks = (self._recent_blocks + [list(acts)])[-2:]
         if acts == self._prev_actions and not moved:
             self._repeat_streak += 1
         else:
@@ -1506,7 +1579,22 @@ class Brain:
             result.status = "stuck"
             result.error = ("skipped a third attempt at the same actions: " + "; ".join(self._repeat_blocked))[:300]
             return True
-        if self._repeat_streak == 1:
+        if steps is not None:
+            self._warned_steps.append(steps)
+            self._log("repeat_steps", lines=len(steps))
+            hidden = (
+                " In background mode the app they went to may be behind other windows, so the screenshot may "
+                "not show what they did; a line marked ok under Confirmed commands ran."
+                if self.cfg.background
+                else ""
+            )
+            self.feedback.append(
+                "You ran the same steps again as in an earlier turn: " + "; ".join(steps) + "." + hidden + " Do not "
+                "run them again: starting them a third time ends the task. If they finished the task, write done; "
+                'if you cannot see whether they worked, tell the user with say "..." what you did and what you '
+                "cannot check; otherwise do something different."
+            )
+        elif self._repeat_streak == 1:
             self.feedback.append(
                 "You wrote exactly the same actions as last turn: " + "; ".join(acts) + ". They did not finish "
                 "the task. Do something different, or say what is blocking you. The same actions again will be "
@@ -1622,10 +1710,20 @@ class Brain:
                 cmd = self._last_mutating_cmd
                 if cmd.verb == "press" and "return" in cmd.args.get("keys", []):
                     no_change = True
+                    # Background mode: keys go to an app that `open` left
+                    # behind other windows, so no change in the screenshot
+                    # is no evidence that Return did nothing there.
+                    hidden = (
+                        " In background mode the app your keys go to may also be behind other windows, so the "
+                        "screenshot cannot show what Return did there: if that app is not visible, the line still "
+                        'ran; do not repeat the steps, tell the user with say "..." what you did.'
+                        if self.cfg.background
+                        else ""
+                    )
                     self.feedback.append(
                         f"No visible screen change after {cmd.as_written}. "
                         "In web browsers or background mode, Return may not submit the form: "
-                        "try clicking the Search or Submit button or focusing the field first."
+                        "try clicking the Search or Submit button or focusing the field first." + hidden
                     )
                 elif cmd.verb in ("click", "double", "el_press"):
                     no_change = True
@@ -1801,6 +1899,7 @@ class Brain:
             self._stroke_capped = False
             self._turn_verbs = set()
             self._turn_actions, self._repeat_blocked = [], []
+            self._restarted = None
             changes0 = getattr(self.ring, "changes", None)
             self._model_failed = False
             turn_task = asyncio.create_task(self._turn(turn))
@@ -1856,11 +1955,21 @@ class Brain:
                     # (public #624): that is not done, whatever the summary says.
                     self.print("done refused: the last action changed nothing on screen")
                     self._log("done_check", ok=False, reason="no visible change after the last action")
-                    self.feedback.append(
-                        "You wrote done, but your last action changed nothing on screen, so it did not take "
-                        "effect. If the task was already complete before it, reply with done alone; "
-                        "otherwise try another way."
-                    )
+                    if self.cfg.background:
+                        # The app the action went to may be hidden: no claim that it failed.
+                        self.feedback.append(
+                            "You wrote done, but the screenshot shows no change after your last action, so done "
+                            "was not accepted. If the app it went to is behind other windows, do not repeat the "
+                            'steps: tell the user with say "..." what you did and that you cannot see the result. '
+                            "If the task was already complete before it, reply with done alone; otherwise try "
+                            "another way."
+                        )
+                    else:
+                        self.feedback.append(
+                            "You wrote done, but your last action changed nothing on screen, so it did not take "
+                            "effect. If the task was already complete before it, reply with done alone; "
+                            "otherwise try another way."
+                        )
                     if self._after_repeat(changes0, result):
                         break
                     if turn < self.cfg.max_turns:
