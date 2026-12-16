@@ -77,14 +77,17 @@ async def replay(
     step_done=1.0,
     task="Check the kite forecast.",
     errors=None,
+    think_s=0.0,
 ):
     """Run `task`; the fake planner writes `script` (one entry per turn),
-    risk scores 0.1. `focus` is the client's ax_focus before the task.
+    taking `think_s` before each, and risk scores 0.1. `focus` is the
+    client's ax_focus before the task.
     `after(ws, cmd, ran)` runs after each command is acknowledged.
     Confirmations get `answer`: "no", "yes" or "timeout" (the pill's
     countdown ran out). Returns (lines run, confirmations, final state)."""
     monkeypatch.setenv("FREEFALL_FAKE_ANSWERS", json.dumps({"risk": LOW, "step_done": step_done}))
-    monkeypatch.setattr("freefall.server.session.get_provider", lambda *_: FakeProvider(script=script))
+    planner = FakeProvider(script=script, first_token_s=think_s)
+    monkeypatch.setattr("freefall.server.session.get_provider", lambda *_: planner)
     ran, asked = [], []
     as_brain_host(monkeypatch, "macos")
     async with client(decider="fake", platform="macos") as (ws, s):
@@ -193,13 +196,21 @@ def test_return_in_a_single_line_field_that_may_be_a_web_page_still_asks(monkeyp
     assert "press return" not in ran
 
 
-def test_a_search_field_is_checked_again_wherever_it_is(monkeypatch):
+@pytest.mark.parametrize("web", [False, True, None], ids=["app", "page", "could not tell"])
+def test_a_search_field_is_checked_again_only_outside_web_pages(monkeypatch, web):
+    # A page's search box may be a compose box that calls itself one.
+    field = dict(role="AXSearchField", title="Search", settled=True)
+    if web is not None:
+        field["web"] = web
     ran, asked, state = run(
         monkeypatch,
         ['press cmd+f\ntype "kites"\npress return\ndone "found"\n'],
-        after=report_after('type "kites"', dict(role="AXSearchField", title="Search", settled=True)),
+        after=report_after('type "kites"', field),
     )
-    assert asked == [] and "press return" in ran and state == "done"
+    if web is False:
+        assert asked == [] and "press return" in ran and state == "done"
+    else:
+        assert asked == [named("press return", 'searchfield "Search"')] and "press return" not in ran
 
 
 @pytest.mark.parametrize(
@@ -215,14 +226,49 @@ def test_return_chords_and_held_return_are_never_checked_again(monkeypatch, line
     assert asked == [f"{line} ({UNKNOWN_FOCUS})"] and line not in ran
 
 
-def test_typed_words_into_a_combo_box_still_ask(monkeypatch):
-    # In a select-style combo box a letter or Space can pick an option.
+@pytest.mark.parametrize("web", [True, None, False], ids=["page", "could not tell", "app"])
+def test_typed_words_into_a_combo_box_ask_only_in_a_web_page(monkeypatch, web):
+    # In a page's select-only combo box a letter or Space can pick an
+    # option; outside pages (the address bar) Space types a space.
+    box = dict(role="AXComboBox", title="Action", settled=True)
+    if web is not None:
+        box["web"] = web
     ran, asked, _ = run(
         monkeypatch,
         ['click 40 40\ntype "two words"\ndone "x"\n'],
-        after=report_after("click 40 40", dict(OMNIBOX, role="AXComboBox", title="Action", settled=True)),
+        after=report_after("click 40 40", box),
     )
-    assert asked == [named('type "two words"', 'combobox "Action"')]
+    if web is False:
+        assert asked == [] and 'type "two words"' in ran
+    else:
+        assert asked == [named('type "two words"', 'combobox "Action"')] and 'type "two words"' not in ran
+
+
+def test_an_unsettled_report_that_does_not_say_web_counts_as_a_page(monkeypatch):
+    # Reviewer's Q4: an older client's report (no `web`, not settled),
+    # accepted once it arrived FOCUS_REPORT_LAG_S after the typing, names a
+    # text field at the next turn's start. A page may call its compose box
+    # that: Return asks, whatever the score.
+    async def later(ws, c, ran):
+        if c["line"] == 'type "oi"':
+
+            async def report():
+                await asyncio.sleep(1.4)
+                field = dict(role="AXTextField", title="Type a message", settled=False, after_cmd=c["cmd_id"])
+                await send(ws, "client.state", **STATE, ax_focus=field)
+
+            asyncio.get_running_loop().create_task(report())
+
+    ran, asked, _ = run(
+        monkeypatch,
+        ["click 40 40\n", 'type "oi"\n', 'press return\ndone "sent"\n'],
+        task="Send Bob oi on WhatsApp.",
+        after=later,
+        step_done=0.0,
+        think_s=2.0,
+    )
+    assert 'type "oi"' in ran
+    assert asked == [named("press return", 'textfield "Type a message"')] and "press return" not in ran
 
 
 @pytest.mark.parametrize("role", ["AXSecureTextField", "AXWebArea", "AXTextArea"])
@@ -336,7 +382,7 @@ def test_the_re_check_asks_the_decider_with_the_field_and_the_newest_screenshot(
             await ws.send(frame(seq=18, color="black"))
             await send(ws, "media.frame.meta", seq=18, display=7)
             await asyncio.sleep(0.05)
-            field = dict(role="AXSearchField", title="Search", settled=True, after_cmd=c["cmd_id"])
+            field = dict(role="AXSearchField", title="Search", settled=True, web=False, after_cmd=c["cmd_id"])
             await send(ws, "client.state", **STATE, ax_focus=field)
 
     ran, asked, _ = run(
@@ -641,6 +687,23 @@ def test_after_an_unanswered_pill_a_click_the_decider_allows_asks(monkeypatch):
     assert sent == [] and confirms == [ASK, "click 70 50"]
 
 
+def test_after_an_unanswered_return_in_a_compose_box_the_click_on_send_asks(monkeypatch):
+    # Reviewer's Q6: the planner looked at the chat (turn 1), typed and
+    # pressed Return (asked, nobody answered), then clicks Send by position:
+    # that click asks too, nobody answers, and the task stops.
+    compose = dict(COMPOSE, web=True)
+    ran, asked, state = run(
+        monkeypatch,
+        ["click 40 40\n", 'type "oi"\npress return\n', 'click 70 50\ndone "sent"\n'],
+        task="Send Bob oi on WhatsApp.",
+        after=report_after(["click 40 40", 'type "oi"'], compose),
+        answer="timeout",
+        step_done=0.0,
+    )
+    assert asked[0] == named("press return", 'textarea "Type a message"')
+    assert asked[1:] == ["click 70 50"] and "click 70 50" not in ran and state == "stopped"
+
+
 def test_after_an_unanswered_pill_the_lines_after_an_answered_one_run_again(monkeypatch):
     # The user answers the second pill: the next click the decider allows runs.
     turns = ["press return\n", "click 70 50\n", 'click 20 20\ndone "x"\n']
@@ -723,7 +786,9 @@ def test_a_confirm_callback_that_fails_is_a_no(monkeypatch):
         ("press return", dict(role="AXComboBox", title="Address and search bar", web=False), (), ""),
         ("press return", dict(role="AXTextArea", title="Type a message"), (), 'textarea "Type a message"'),
         ("press return", dict(role="AXTextField", title="Type a message", web=True), (), 'textfield "Type a message"'),
-        ("press return", dict(role="AXSearchField", title="Search", web=True), (), ""),
+        ("press return", dict(role="AXSearchField", title="Search", web=True), (), 'searchfield "Search"'),
+        ("press return", dict(role="AXSearchField", title="Search", web=False), (), ""),
+        ("press return", dict(role="AXSearchField", title="Search"), (), ""),  # an element-table target
         ("press return", dict(role="field", title="Name"), (), ""),  # a Rust client's text field
         ("press return", dict(role="document", title="Notes"), (), 'document "Notes"'),
         ("press return", dict(role="AXButton", title="Continue"), (), 'button "Continue"'),
@@ -739,6 +804,9 @@ def test_a_confirm_callback_that_fails_is_a_no(monkeypatch):
         ('type "two words"', dict(role="AXTextArea", title="Notes"), (), ""),
         ('type "two words"', dict(role="AXButton", title="OK"), (), 'button "OK"'),
         ("press space", dict(role="AXTextField", title="Search"), (), ""),
+        ("press space", dict(role="AXComboBox", title="Size", web=True), (), 'combobox "Size"'),
+        ("press space", dict(role="AXComboBox", title="Size", web=False), (), ""),
+        ("press space", dict(role="AXTextField", title="Search", web=True), (), ""),
     ],
 )
 def test_the_focus_floor_holds_wherever_the_focus_comes_from(line, el, held, floor):
@@ -746,6 +814,21 @@ def test_the_focus_floor_holds_wherever_the_focus_comes_from(line, el, held, flo
     # at a turn's start, the field of the last `type #N`, the re-check.
     got = focus_floor(parse_line(line), [el], held)
     assert got == (floor if floor in ("", UNKNOWN_FOCUS) else f"the focused element is {floor}, as the app names it")
+
+
+@pytest.mark.parametrize("line", ["press return", "press space", 'type "two words"'])
+@pytest.mark.parametrize(
+    "role", ["AXTextField", "AXSearchField", "AXComboBox", "AXTextArea", "AXWebArea", "AXButton", "AXSecureTextField"]
+)
+@pytest.mark.parametrize("web", [True, False])
+def test_the_re_check_and_the_gate_agree_on_every_report(line, role, web):
+    # A report the re-check accepts is one the gate's focus floor lets the
+    # decider score; client_focus gives every report a `web`.
+    from freefall.brain.loop import rechecks
+
+    el = dict(role=role, title="X", web=web)
+    if rechecks(parse_line(line), el):
+        assert focus_floor(parse_line(line), [el]) == ""
 
 
 def test_return_into_a_text_area_asks_at_any_score(monkeypatch):

@@ -100,17 +100,19 @@ TEXT_ROLES = {"AXTextField", "AXTextArea", "AXSearchField", "AXComboBox", "field
 # text input in that report lets it be checked again with that element as
 # its target; anything else (a button, no report) still asks.
 FOCUS_WAIT_S = 3.0
-# Which reports let that line be checked again. A plain Return: a search
-# field, or a text field or combo box the client found outside any web page
+# Which reports let that line be checked again. A plain Return: a text
+# field, search field or combo box the client found outside any web page
 # (`web` false: browser chrome such as the address bar, which Chromium
 # reports as a combo box). A web page sets its controls' roles and names, so
-# a page's "text field" may be a compose box where Return sends; a text area
-# (WhatsApp, Messages, Slack) is one. A plain Space or typed words: a text
-# field or text area, where a space presses nothing; not a combo box, where
-# a letter or Space can pick an option.
-RECHECK_RETURN_ROLES = {"AXTextField", "AXComboBox"}  # outside web pages only
-RECHECK_SEARCH_ROLES = {"AXSearchField"}
+# a page's "text field" or "search field" may be a compose box where Return
+# sends; a text area (WhatsApp, Messages, Slack) is one. A plain Space or
+# typed words: a text field, search field or text area, where a space
+# presses nothing, and a combo box outside web pages; in a page a letter or
+# Space can pick an option of a select-only combo box. The gate's focus
+# floor (safety/gate.py focus_floor) agrees on every report.
+RECHECK_RETURN_ROLES = {"AXTextField", "AXSearchField", "AXComboBox"}  # outside web pages only
 RECHECK_SPACE_ROLES = {"AXTextField", "AXSearchField", "AXTextArea"}
+RECHECK_SPACE_OUTSIDE_PAGE_ROLES = {"AXComboBox"}
 # The floor for a line that needs a risk check while a confirmation nobody
 # answered is open (server/dispatch.py): it asks, whatever the score.
 HELD_BACK = "an earlier confirmation got no answer"
@@ -355,9 +357,10 @@ def rechecks(cmd: Command, el: dict) -> bool:
     """Whether a plain Return or Space whose focus was unknown may be checked
     again with `el`, the client's settled report, as its target."""
     role = el.get("role")
+    outside_page = el.get("web") is False
     if presses_return(cmd):
-        return role in RECHECK_SEARCH_ROLES or (role in RECHECK_RETURN_ROLES and el.get("web") is False)
-    return role in RECHECK_SPACE_ROLES
+        return role in RECHECK_RETURN_ROLES and outside_page
+    return role in RECHECK_SPACE_ROLES or (role in RECHECK_SPACE_OUTSIDE_PAGE_ROLES and outside_page)
 
 
 def moves_focus(cmd: Command) -> bool:

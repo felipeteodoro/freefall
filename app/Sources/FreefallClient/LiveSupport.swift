@@ -87,12 +87,15 @@ public enum AXSearch {
     /// A dialog's title and the text in it (static texts, a bounded walk,
     /// never under a password field), for the gate: "Delete “Report 12”?
     /// This cannot be undone."
-    static func dialogText(_ d: AXNode, title: String, maxNodes: Int = 80) -> String {
+    /// `timeout`: the messaging timeout set on every node read (the focus
+    /// read's, so a hung app answers each call late by at most that).
+    static func dialogText(_ d: AXNode, title: String, maxNodes: Int = 80, timeout: Float? = nil) -> String {
         var texts: [String] = []
         var stack = d.children.reversed() as [AXNode]
         var seen = 0
         while let n = stack.popLast(), seen < maxNodes {
             seen += 1
+            if let timeout { AXUIElementSetMessagingTimeout(n.element, timeout) }
             let role = n.role
             if isSecure(role: role, subrole: n.subrole) { continue }
             if role == "AXStaticText", let v = n.value, !v.isEmpty { texts.append(v) }
@@ -108,9 +111,14 @@ public enum AXSearch {
     /// Call it off the main thread: an app that hangs answers late.
     public static func focus(of a: NSRunningApplication?) -> (role: String, title: String, context: String, web: Bool?)? {
         guard let a else { return nil }
+        // Every node read gets the short timeout, not only the app: a
+        // timeout set on one AXUIElement does not carry to the elements it
+        // returns.
+        let timeout: Float = 0.1
         let root = AXNode.application(pid: a.processIdentifier)
-        AXUIElementSetMessagingTimeout(root.element, 0.1)
+        AXUIElementSetMessagingTimeout(root.element, timeout)
         guard let f = root.focused else { return nil }
+        AXUIElementSetMessagingTimeout(f.element, timeout)
         let role = isSecure(role: f.role, subrole: f.subrole) ? "AXSecureTextField" : f.role
         var title = ElementContext.name(title: f.title, label: f.label, placeholder: f.string("AXPlaceholderValue") ?? "",
                                         help: f.string(kAXHelpAttribute) ?? "")
@@ -123,6 +131,7 @@ public enum AXSearch {
         // goes on (role and parent only) until it meets a web area or the
         // window, to tell a page's field from the app's own.
         while let n = p, depth < ElementContext.focusWalkLimit {
+            AXUIElementSetMessagingTimeout(n.element, timeout)
             let r = n.role
             if r.isEmpty { break }  // no answer: web content unknown
             if r == "AXApplication" { reachedTop = true; break }
@@ -132,7 +141,7 @@ public enum AXSearch {
                 let own = n.title.isEmpty ? n.label : n.title
                 if title.isEmpty, r != "AXWindow", !own.isEmpty { title = String(own.prefix(ElementContext.nameLimit)) }
                 if context.isEmpty, ElementContext.isDialog(role: r, subrole: n.subrole, title: own) {
-                    context = dialogText(n, title: own)
+                    context = dialogText(n, title: own, timeout: timeout)
                 }
             }
             if r == "AXWindow" { reachedTop = true; break }

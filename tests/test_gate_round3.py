@@ -45,7 +45,10 @@ def el(n, role, title=None, x=0, y=0, w=24, h=8, **kw):
 SEARCH = el(3, "AXSearchField", "Search", 2, 50, w=60)
 REPORT = el(4, "AXLink", "Report 01", 2, 70)
 DELETE = el(5, "AXButton", "Delete selected", 60, 70, w=40)
-FIELD = dict(role="AXSearchField", title="Search")
+# The client's report of a native search field: the client says it is
+# outside any web page. A report that does not say counts as a page, where
+# Return asks (test_background_focus_gate.py).
+FIELD = dict(role="AXSearchField", title="Search", web=False)
 
 
 async def replay(

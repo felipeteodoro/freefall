@@ -225,13 +225,13 @@ FOCUS_MOVING_KEYS = SAFE_KEYS
 # Return in one of these submits its one line (an address bar, a search box).
 # Anywhere else it may send a message (a chat's compose text area) or press
 # what has focus, so it asks whatever the score. A web page sets its own
-# controls' roles: a text field or combo box the client found in one (`web`
-# true) may be a compose box, so it asks too; a search field does not.
-# "field" and "combobox": the Rust clients' text field and combo box. They
-# send no focus report, so these come only from the element table (the
-# field the planner clicked or typed into), as before.
+# controls' roles: any input in a focus report that is in a web page, or
+# that could not tell (`web` true, server/dispatch.py client_focus), may be
+# a compose box, so it asks too, search fields included. Element-table
+# targets (the field the planner clicked or typed into) carry no `web`:
+# their role decides, as before. "field" and "combobox": the Rust clients'
+# text field and combo box, which come only from the element table.
 SINGLE_LINE_ROLES = {"AXTextField", "AXSearchField", "AXComboBox", "field", "combobox"}
-PAGE_SAFE_RETURN_ROLES = {"AXSearchField"}
 # Space in one of these types a space, or scrolls the page. On anything else
 # (a button, a checkbox, a link, a row) it may press it, so it asks.
 # "field", "combobox" and "document": the Rust clients' text roles.
@@ -246,6 +246,9 @@ SPACE_SAFE_ROLES = {
     "combobox",
     "document",
 }
+# Space in a combo box in a web page (`web` true) may pick an option of a
+# select-only combo box, so it asks; outside one it types a space.
+PAGE_SPACE_UNSAFE_ROLES = {"AXComboBox"}
 
 
 def is_focus_key(cmd: Command) -> bool:
@@ -293,8 +296,10 @@ def focus_floor(cmd: Command, targets: Sequence[dict], held: Iterable[str] = ())
       presses something unknown;
     - Return with another key (shift+return in a field) or under a held
       key, Return in anything but a single-line input, and Return in an
-      input the client found inside a web page may send or press it;
-    - Space on anything but a text input or a page may press it.
+      input a focus report puts in a web page (or cannot place) may send or
+      press it;
+    - Space on anything but a text input or a page, or in a combo box in a
+      web page, may press it or pick an option.
     Element commands carry their own element and are not checked here."""
     if not presses_focus(cmd) or command_element(cmd):
         return ""
@@ -310,10 +315,12 @@ def focus_floor(cmd: Command, targets: Sequence[dict], held: Iterable[str] = ())
     sends = presses_return(cmd)
     for el in targets:
         role = str(el.get("role") or "")
-        in_page = el.get("web") is True and role not in PAGE_SAFE_RETURN_ROLES
+        # True on every focus report but one the client placed outside web
+        # content (client_focus); element-table targets have no `web`.
+        in_page = el.get("web") is True
         if sends and (others or role not in SINGLE_LINE_ROLES or in_page):
             return focused_reason(el)
-        if not sends and role not in SPACE_SAFE_ROLES:
+        if not sends and (role not in SPACE_SAFE_ROLES or (in_page and role in PAGE_SPACE_UNSAFE_ROLES)):
             return focused_reason(el)
     return ""
 

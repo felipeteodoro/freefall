@@ -373,6 +373,11 @@ def recoverable(error, mode):
 
 
 # A confirmation nobody answered (Background mode): the line did not run.
+# Until the user approves one, every line that needs a risk check asks
+# (SessionBrain._holds_back, Brain._finalize: "an earlier confirmation got no
+# answer"). Approving any of those held lines, or any other confirmation,
+# resets the count (`_unanswered`) and with it the hold; a "no" stops the
+# task; a second one nobody answers stops it too.
 UNANSWERED_FEEDBACK = (
     "{line} did not run: it needed the user's OK and nobody answered the confirmation in time, so nothing was "
     "approved. Until the user answers, every checked line asks first. Do not do the same thing another way. If "
@@ -499,12 +504,12 @@ class SessionBrain(Brain):
         if context:
             el["dialog"] = context
         # Inside a web page (true), or app chrome such as the address bar
-        # (false). A settled read that could not tell counts as a page: it
-        # is the read a turn's Return may be checked against.
-        if isinstance(f.get("web"), bool):
-            el["web"] = f["web"]
-        elif f.get("settled") is True:
-            el["web"] = True
+        # (false). A report that does not say (an older client, a read that
+        # could not tell, settled or not) counts as a page: a page sets the
+        # role and name it reports. The gate and the re-check treat Return
+        # (and Space in a combo box) in a page as a possible send.
+        web = f.get("web")
+        el["web"] = web if isinstance(web, bool) else True
         return el
 
     def focus_settles(self):
