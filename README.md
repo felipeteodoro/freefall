@@ -329,6 +329,8 @@ Run `freefall serve` with the app connected and the MCP server drives the app th
 
 ## Use any model
 
+The Mac app remembers your model for each provider. For example, after trying another provider, selecting **Local** again restores your Ollama model.
+
 | Provider string | Uses |
 |---|---|
 | `openai:<model>` | OpenAI Responses API, streamed |
@@ -420,6 +422,8 @@ circle X Y R        arrow X1 Y1 X2 Y2   highlight X Y W H    clear   (ink on the
 | open example.com, open github.com/trending | The Mac app adds `https://` to a bare domain and opens it in the default browser. Private mode requires the shared browser. |
 | open mailto:hello@example.com?subject=Hello%20there | Start a draft in the default mail app. Only `subject` and `body` are supported. Private mode refuses mail drafts. |
 | again, a little more | repeats the last scroll (or half of it) within 15 seconds |
+
+On macOS, after Background opens an app such as Safari, subsequent keys go to that app. If Freefall cannot identify a single matching process, it refuses the keystroke. A subsequent `click` command can select a window for the next keystroke.
 
 Coordinates are screenshot pixels; the executor maps them to screen points. When the app limits itself to one target app, each turn also lists that app's accessibility elements as `#N`, and the model can act on an element by its number instead of guessing pixels. The app checks the element again right before acting and refuses if it changed.
 
