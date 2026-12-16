@@ -47,6 +47,27 @@ import Testing
         #expect(ClientSession.reportedFrontmost(name: "Mail", pid: 10, hasTarget: false, targetPID: nil) == "Mail")
     }
 
+    @Test func backgroundWithoutATargetReadsTheFocusOfTheAppKeysGoTo() {
+        // Background keys go to the executor's key target, which may sit
+        // behind other windows; the frontmost app's focus is the wrong one.
+        #expect(ClientSession.readsKeyTargetFocus(mode: .background, hasTarget: false))
+        #expect(!ClientSession.readsKeyTargetFocus(mode: .background, hasTarget: true))  // only the target, as before
+        #expect(!ClientSession.readsKeyTargetFocus(mode: .drive, hasTarget: false))  // Drive keys go to the frontmost app
+        #expect(!ClientSession.readsKeyTargetFocus(mode: .dryRun, hasTarget: false))
+        let e = Executor(mode: .background, poster: RecordingPoster())
+        e.frontmostPID = { 4242 }
+        #expect(e.keyTargetPID() == 4242)  // nothing clicked or opened yet: the frontmost app, like a key line
+        e.frontmostPID = { ProcessInfo.processInfo.processIdentifier }
+        #expect(e.keyTargetPID() == nil)  // never Freefall itself
+    }
+
+    @Test func aFocusReadSettlesOnlyAfterTheLagSinceTheLastCommand() {
+        #expect(ClientSession.focusSettled(ranAt: nil, now: 0))  // no command ran
+        #expect(!ClientSession.focusSettled(ranAt: 10, now: 10.5))
+        #expect(!ClientSession.focusSettled(ranAt: 10, now: 10 + ClientSession.focusSettleS - 0.01))
+        #expect(ClientSession.focusSettled(ranAt: 10, now: 10 + ClientSession.focusSettleS + 0.01))
+    }
+
     @Test func secureFieldsAreNeverListed() {
         #expect(AXSearch.isSecure(role: "AXTextField", subrole: "AXSecureTextField"))
         #expect(AXSearch.isSecure(role: "AXSecureTextField", subrole: ""))

@@ -691,6 +691,23 @@ import Testing
         m.advance(pointer: .zero, now: start + 3.5)
         #expect(answer == false)  // time-out means no
         #expect(m.confirm == nil)
+        #expect(m.lastAnswerTimedOut)  // and the reply says nobody answered
+    }
+
+    @Test func onlyACountdownThatRanOutCountsAsTimedOut() {
+        let m = BuddyModel()
+        var answers: [(Bool, Bool)] = []
+        m.onConfirm = { _, ok in answers.append((ok, m.lastAnswerTimedOut)) }
+        m.requestConfirm(id: "c1", summary: "press return", countdown: 3)
+        m.answerConfirm(false)  // Cancel
+        m.requestConfirm(id: "c2", summary: "press return", countdown: 3)
+        m.advance(pointer: .zero, now: m.confirm!.start + 3.5)  // ran out
+        m.requestConfirm(id: "c3", summary: "press return", countdown: 3)
+        m.showError("Brain disconnected")  // leaving the waiting state
+        m.requestConfirm(id: "c4", summary: "press return", countdown: 3)
+        m.answerConfirm(true, timedOut: true)  // an approval is never a time-out
+        #expect(answers.map(\.0) == [false, false, false, true])
+        #expect(answers.map(\.1) == [false, true, false, false])
     }
 
     @Test func confirmWaitUsesTheShorterOfBrainAndSettings() {
