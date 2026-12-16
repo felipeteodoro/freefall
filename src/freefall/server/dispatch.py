@@ -155,7 +155,9 @@ class WireGate(SafetyGate):
             countdown_s=60,
         )
         await s.label("Working")
-        return approved is True
+        # None: no answer (the pill's countdown ran out, or no reply came).
+        # Never an approval: the gate denies it like a "no".
+        return None if approved is None else approved is True
 
     async def finalize(self, cmd, v):
         v = self.ordered_verdict(cmd, v)
@@ -341,6 +343,31 @@ def recoverable(error, mode):
     return RECOVERY_HINTS.get(error.split(":")[0].strip())
 
 
+# A confirmation nobody answered (Background mode): the line did not run.
+UNANSWERED_FEEDBACK = (
+    "{line} did not run: it needed the user's OK and nobody answered the confirmation in time, so nothing was "
+    "approved. Do not do the same thing another way. If the task still needs it, check the screen and write "
+    "that line again so the user is asked again; otherwise tell the user with say what is waiting for them."
+)
+
+
+def line_name(cmd) -> str:
+    """The line for the user's status and History: typed text is left out."""
+    if cmd.verb in ("type", "el_type"):
+        return 'type "…"' if cmd.verb == "type" else f'type #{cmd.args.get("el")} "…"'
+    return cmd.raw if len(cmd.raw) <= 80 else cmd.raw[:79] + "…"
+
+
+def stop_reason(cmd, error, extra) -> str:
+    """Why a refused or failed line stopped the task, as the user reads it
+    ("Task stopped: ..."): a confirmation names the line that waited."""
+    if not error and extra.get("unanswered"):
+        return f"{line_name(cmd)} waited for your OK and got no answer"
+    if not error and extra.get("declined"):
+        return f"you did not confirm {line_name(cmd)}"
+    return "command failed or denied"
+
+
 def client_to_session(at, frame):
     """A client-clock time on the session clock, offset by the newest frame
     (its client timestamp vs when it reached the brain; on loopback the
@@ -392,12 +419,18 @@ class SessionBrain(Brain):
         stale however recently it arrived (a slow read reports old focus).
         A report without `after_cmd` counts only before any line moved focus.
         Also, a report counts only once it arrived FOCUS_REPORT_LAG_S after
-        that line ran."""
+        that line ran, or once the client says it is `settled`: the read
+        started at least that long after `after_cmd` finished, so the app had
+        time to move focus. The client sends a state only on change, so an
+        unchanged focus is never sent again after the lag; `settled` is how
+        such a report still counts."""
         s = self.executor.s
-        if getattr(s, "state_t", 0.0) < getattr(s, "focus_moved_t", 0.0) + FOCUS_REPORT_LAG_S:
-            return None
         f = s.state.get("ax_focus")
         if not isinstance(f, dict):
+            return None
+        if f.get("settled") is not True and (
+            getattr(s, "state_t", 0.0) < getattr(s, "focus_moved_t", 0.0) + FOCUS_REPORT_LAG_S
+        ):
             return None
         after = _cmd_serial(f.get("after_cmd"))
         if after < getattr(s, "focus_moved_serial", 0) or after > s.serial:
@@ -413,6 +446,11 @@ class SessionBrain(Brain):
         if context:
             el["dialog"] = context
         return el
+
+    def focus_settles(self):
+        """The client marks its focus reports `settled` (session.py), so a
+        fresh report of an unchanged focus arrives without a state change."""
+        return getattr(self.executor.s, "focus_settles", False) is True
 
     async def _dispatch(self, cmd, timing, frame, assessment=None, plan=None):
         if cmd.verb == "point" or self.refuses(cmd):
@@ -478,8 +516,19 @@ class SessionBrain(Brain):
                 # planner why and let it try another way on the next turn.
                 self._recoveries += 1
                 self.feedback.append(f"{cmd.raw} did not run ({error.split(':')[0]}): {hint}")
+            elif (
+                not error
+                and timing.extra.get("unanswered")
+                and s.mode == "background"
+                and self._recoveries < MAX_RECOVERIES
+            ):
+                # Nobody answered the confirmation: the line did not run and
+                # nothing was approved. In Background mode the planner gets
+                # that as feedback; the next turn that needs it asks again.
+                self._recoveries += 1
+                self.feedback.append(UNANSWERED_FEEDBACK.format(line=cmd.as_written))
             else:
-                self.killswitch.trigger("command failed or denied")
+                self.killswitch.trigger(stop_reason(cmd, error, timing.extra))
         elif cmd.verb == "note":
             await s.publish_tasks()
         elif cmd.verb in MUTATING:
