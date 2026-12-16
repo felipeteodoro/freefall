@@ -27,6 +27,12 @@ Adapter conventions (all providers, including the OpenAI ones):
   act, and fails the task if the next reply is flagged too (`brain/loop.py`).
   An optional `planner_note` string is added after the brain's system prompt
   when the provider plans a task, never in Guide.
+- A reply that stopped before it ended (at `max_tokens`, or for any other
+  reason than a normal stop) must not end like a complete one: yield its
+  text, then raise `ReplyCutOff`, so its unfinished last line never runs.
+  Only the Gemini adapter does so for now; Anthropic (stop_reason
+  max_tokens), the OpenAI-compatible ones (finish_reason length) and
+  Responses (response.incomplete) are a follow-up.
 """
 
 from __future__ import annotations
@@ -44,6 +50,7 @@ __all__ = [
     "Provider",
     "StreamTiming",
     "ProviderError",
+    "ReplyCutOff",
     "Delta",
 ]
 
@@ -73,6 +80,21 @@ class ProviderError(RuntimeError):
         from ..redact import redact
 
         super().__init__(*(redact(a) if isinstance(a, str) else a for a in args))
+
+
+class ReplyCutOff(ProviderError):
+    """The reply stopped before it ended. `reason`: "max_tokens" (the output
+    token limit), else the provider's word for the stop (Gemini: SAFETY,
+    RECITATION, OTHER...) or "no finish reason" (the stream ended without
+    saying the reply was complete). Raised after the reply's last text: the
+    lines it finished stand, and its last line may be unfinished. The
+    planner loop drops that line, never runs it, and tells the model on its
+    next turn. Any other caller sees a ProviderError, as for a failed call.
+    Only the Gemini adapter raises it for now (see the conventions above)."""
+
+    def __init__(self, message: str, reason: str = "max_tokens") -> None:
+        super().__init__(message)
+        self.reason = reason
 
 
 @dataclass
