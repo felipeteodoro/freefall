@@ -199,6 +199,9 @@ WINDOWS_SEND_COMBOS = [{"control", "return"}, {"option", "s"}]
 # element (the table element of the last `focus #N` / `type #N`, and the
 # client's `ax_focus` report).
 FOCUS_KEYS = {"return", "space"}
+# The floor for Space or Return (or typed text with a space or line break)
+# when nothing names what has keyboard focus.
+UNKNOWN_FOCUS = "the focused element is unknown"
 SAFE_KEYS = {"up", "down", "left", "right", "tab", "escape", "pageup", "pagedown", "home", "end"}
 
 
@@ -417,6 +420,10 @@ class Verdict:
     decision_ms: float | None = None
     backend: str = ""
     fast: bool = False  # allowed by the fast path, without a decider call
+    # Denied because a confirmation got no answer (the countdown ran out, or
+    # the reply never came), or because the user said no to it.
+    unanswered: bool = False
+    declined: bool = False
 
 
 def normalized_score(a: Answer, levels: int) -> float | None:
@@ -457,7 +464,7 @@ class SafetyGate:
         timeout_s: float = 2.5,
         mode: str = "mutating",
         levels: int = 5,
-        confirm: Callable[[Command, Verdict], Awaitable[bool]] | None = None,
+        confirm: Callable[[Command, Verdict], Awaitable[bool | None]] | None = None,
         live: bool = False,
         confirmations: bool = True,
         platform: str | None = None,
@@ -715,11 +722,11 @@ class SafetyGate:
             score, ms, backend = await self.risk(cmd, frame, context, under, targets)
             floor = self.floor(cmd, under, targets)
             if not floor and presses_focus(cmd) and not command_element(cmd) and not targets and not under:
-                floor = "the focused element is unknown"
+                floor = UNKNOWN_FOCUS
             if not floor and cmd.verb in TEXT_VERBS and _tab_then_press(cmd.args["text"]):
                 # Tab moves focus mid-text; the space or line break after it
                 # presses whatever took focus.
-                floor = "the focused element is unknown"
+                floor = UNKNOWN_FOCUS
             if score is None:
                 # No usable score (a broken decider, see risk()): ask rather
                 # than read nothing as "no risk".
@@ -785,10 +792,12 @@ class SafetyGate:
         return None
 
     async def finalize(self, cmd: Command, v: Verdict) -> Verdict:
-        """Ask the user for confirmation in command order."""
+        """Ask the user for confirmation in command order. A confirm callback
+        that returns None got no answer (its countdown ran out): the line is
+        denied like a "no", and the verdict says it went unanswered."""
         v = self.ordered_verdict(cmd, v)
         if v.action == "confirm" and self.live:
-            ok = False
+            ok: bool | None = False
             if self.confirm is not None:
                 try:
                     ok = await self.confirm(cmd, v)
@@ -796,8 +805,10 @@ class SafetyGate:
                     ok = False
             if ok:
                 v.action, v.reason = "allow", v.reason + " (confirmed by user)"
+            elif ok is None:
+                v.action, v.reason, v.unanswered = "deny", v.reason + " (no answer)", True
             else:
-                v.action, v.reason = "deny", v.reason + " (not confirmed)"
+                v.action, v.reason, v.declined = "deny", v.reason + " (not confirmed)", True
         if v.action != "deny":
             if cmd.verb == "hold":
                 self.held.add(cmd.args["key"])

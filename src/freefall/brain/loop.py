@@ -42,7 +42,16 @@ from ..decide.base import Decider
 from ..open_links import SCHEME
 from ..providers.base import Message, Provider
 from ..redact import error_text
-from ..safety.gate import AX_FOCUS_FAILED, FOCUS_KEYS, MODIFIER_KEYS, SafetyGate, Verdict, leaves_field_at
+from ..safety.gate import (
+    AX_FOCUS_FAILED,
+    FOCUS_KEYS,
+    MODIFIER_KEYS,
+    TEXT_VERBS,
+    UNKNOWN_FOCUS,
+    SafetyGate,
+    Verdict,
+    leaves_field_at,
+)
 from ..safety.killswitch import KillSwitch
 from ..tasks import TaskStore
 from ..telemetry import Telemetry
@@ -71,6 +80,13 @@ STOPPED_BEFORE_SEND = "stopped_before_send"
 # submits the field's form or does nothing; it presses no button).
 # "field" and "combobox": the roles the Rust clients (Windows, Linux) report.
 TEXT_ROLES = {"AXTextField", "AXTextArea", "AXSearchField", "AXComboBox", "field", "combobox"}
+# A Space or Return whose focus was unknown when it was checked (an earlier
+# line of the same turn moved focus) waits this long, once the lines before
+# it ran, for the client's settled report of the focused element. Only a
+# text input in that report lets it be checked again with that element as
+# its target; anything else (a button, no report) still asks.
+FOCUS_WAIT_S = 3.0
+TYPING_ROLES = {"AXTextField", "AXTextArea", "AXSearchField"}
 
 # Lines that put text in or open something. Steps with one of them that run
 # again type the same text again or open another tab or window, so they are a
@@ -673,6 +689,52 @@ class Brain:
         (client.state `ax_focus`), as an element dict; None here."""
         return None
 
+    def focus_settles(self) -> bool:
+        """The client sends a settled focus report after each line, so an
+        unknown focus is worth waiting for (`_focus_after_wait`); False here."""
+        return False
+
+    async def _focus_after_wait(self, cmd: Command, frame: Frame, assessed: Verdict, plan: dict | None) -> Verdict:
+        """`assessed` asks only because the focused element was unknown when
+        the line was checked: an earlier line of this turn had moved focus
+        (`_plan` drops the client's report then), and the brain cannot name
+        what took it. The lines before this one have run now. Wait up to
+        FOCUS_WAIT_S for the client's report read after them
+        (`client_focus` decides whether it is fresh). A text input in it
+        (the address bar after Cmd+T, the field just typed into) is checked
+        again as the line's target: the decider with the task, the name and
+        dialog floor, nothing skipped. A button or anything else keeps the
+        line asking, and the question names what Return or Space would
+        press. No report in time: unchanged. Never turns an ask into an
+        allow by itself."""
+        el = self.client_focus()
+        deadline = time.monotonic() + FOCUS_WAIT_S
+        while el is None and time.monotonic() < deadline and not self._stopping():
+            await asyncio.sleep(0.05)
+            el = self.client_focus()
+        if el is None or self._stopping():
+            return assessed
+        if el.get("role") not in TYPING_ROLES:
+            why = self.gate.floor(cmd, "", [el]) or f"the focused element is {element_describe(el)}"
+            return Verdict("confirm", why, assessed.risk, assessed.decision_ms, assessed.backend)
+        self.print(f"  {cmd.raw}: focus is {element_describe(el)}, checking it again")
+        self._log("focus_recheck", line=cmd.raw, role=el.get("role"))
+        context = f"Task: {self.task}\nRecent: {'; '.join(self.confirmed[-4:])}"
+        held = (plan or {}).get("held", ())
+        return await self.gate.assess(cmd, frame, context, targets=[el], held=held, allow_fast=False)
+
+    def _waits_for_focus(self, cmd: Command, assessed: Verdict) -> bool:
+        """Only a line that asks because its focus is unknown, live, with
+        confirmations on and a client that reports settled focus. Typed text
+        that leaves the field first (Tab) asks whatever is focused now."""
+        if assessed.action != "confirm" or assessed.reason != UNKNOWN_FOCUS:
+            return False
+        if not self.gate.live or not self.gate.confirmations or not self.focus_settles():
+            return False
+        if cmd.verb in TEXT_VERBS and leaves_field_at(cmd.args["text"]) >= 0:
+            return False
+        return cmd.verb in ("press", "hold", "type")
+
     def _note_focus_moved(self) -> None:
         """A line that may have moved keyboard focus just ran: older focus
         reports from the client no longer count."""
@@ -1002,8 +1064,13 @@ class Brain:
                 f"{cmd.as_written} refused: move the pointer to the start point first (move X Y), then hold mouse."
             )
         else:
-            verdict = await self._finalize(cmd, await assessment)
+            assessed = await assessment
+            if self._waits_for_focus(cmd, assessed):
+                assessed = await self._focus_after_wait(cmd, frame, assessed, plan)
+            verdict = await self._finalize(cmd, assessed)
         timing.extra["verdict"] = verdict.action
+        if verdict.unanswered or verdict.declined:
+            timing.extra["unanswered" if verdict.unanswered else "declined"] = True
         if verdict.fast:
             timing.extra["risk_backend"] = verdict.backend
         if verdict.risk is not None:
