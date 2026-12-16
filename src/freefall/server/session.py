@@ -98,17 +98,32 @@ ENDED = {
 TYPED_OUT = "[typed text]"
 
 
-def without_typed(text, typed):
+def without_typed(text, typed, request=""):
     """`text` (a task's result) with the text its type and el_type lines
     carried, run or not, replaced by TYPED_OUT: as typed, and as a line
     quotes it (a stop reason quotes the line that failed). For a task that
-    did not finish: its message must not be there to type again. Matched
-    whole, ignoring case and spacing; text of one character is kept."""
-    text = " ".join(text.split())
-    forms = {" ".join(f.split()) for p in typed for f in (p, quote(p)[1:-1])}
-    for form in sorted((f for f in forms if len(f) > 1), key=len, reverse=True):
-        text = re.sub(rf"(?<!\w){re.escape(form)}(?!\w)", TYPED_OUT, text, flags=re.I)
-    return text
+    did not finish: its message must not be there to type again.
+
+    Only a message counts: a text of 3 or more words or 12 or more
+    characters. A name or a word ("Lucas", "ok") would garble a question
+    such as which Lucas to message. So would a text the `request` already
+    holds, and the row shows the request anyway. Whole matches, ignoring
+    case and spacing, in one pass (longest first), so a text never matches
+    inside a marker put in for another."""
+
+    def norm(v):
+        return " ".join(v.split())
+
+    asked = norm(request).lower()
+    forms = set()
+    for p in typed:
+        if (len(p.split()) >= 3 or len(norm(p)) >= 12) and norm(p).lower() not in asked:
+            forms |= {norm(p), norm(quote(p)[1:-1])}
+    text = norm(text)
+    if not forms:
+        return text
+    either = "|".join(re.escape(f) for f in sorted(forms, key=len, reverse=True))
+    return re.sub(rf"(?<!\w)(?:{either})(?!\w)", TYPED_OUT, text, flags=re.I)
 
 
 def history_hint(history):
@@ -264,7 +279,7 @@ class Session:
         # The session's own mode while a task's job runs, which may borrow
         # another (run_task): put back by restore_mode, also for a job
         # cancelled before it started. None when no job holds it.
-        self._lent_from = None
+        self._lent_from = None  # (mode, the job that holds it)
         self.modes = {"dry-run"}
         self.consent = False
         self._publish_lock = asyncio.Lock()
@@ -434,24 +449,27 @@ class Session:
         step never runs that code: stop() puts the mode back then. The
         coroutine is made only once the job starts, so none is left
         unawaited."""
-        self._lent_from = own_mode
 
         async def job():
             try:
                 return await work()
             finally:
-                self.restore_mode()
+                self.restore_mode(asyncio.current_task())
 
         self.job = asyncio.create_task(job())
+        self._lent_from = own_mode, self.job
 
-    def restore_mode(self):
-        """Put back the session's own mode after a job that may have borrowed
-        another (start_job); nothing when no job holds it. Going back is a
-        mode change like any other: the earlier tasks are dropped (#819), and
-        Drive comes back only while the app still consents to it."""
-        mode, self._lent_from = self._lent_from, None
-        if mode is not None:
-            self.mode = mode if mode != "drive" or self.consent else "dry-run"
+    def restore_mode(self, job):
+        """Put back the session's own mode after `job`, which may have
+        borrowed another (start_job). Nothing unless `job` is the one that
+        holds it: an older job ending late never changes the mode of a newer
+        one, nor a mode set since (set_mode). Going back is a mode change like
+        any other: the earlier tasks are dropped (#819), and Drive comes back
+        only while the app still consents to it."""
+        if self._lent_from is None or self._lent_from[1] is not job:
+            return
+        mode, self._lent_from = self._lent_from[0], None
+        self.mode = mode if mode != "drive" or self.consent else "dry-run"
 
     def scripted_ok(self, mode):
         """May a scripted model (fake:) send input in `mode`? Dry-run and
@@ -986,18 +1004,19 @@ class Session:
         with how it ended (`status`: a RunResult status, or "cancelled" for
         Stop). The user's stopped, failed and unfinished tasks are kept too,
         marked so: the app's memory still lists their request without saying
-        how it ended, and "try again" needs them. Their result loses the text
-        their type lines carried (`typed`, without_typed). Other tasks (Live,
-        MCP, model-made) are kept only when done: never in the app's memory,
-        they leave nothing to follow up on otherwise."""
+        how it ended, and "try again" needs them. A result of a task that did
+        not end done loses the text its type lines carried (`typed`,
+        without_typed). Other tasks (Live, MCP, model-made) are never in the
+        app's memory: they are kept only when done, or when they ended with a
+        message to the user (an MCP client's next request may answer it)."""
         if not self.memory:
             self._history.clear()
             return
         user = t.id in self.user_tasks
         if status != "done":
-            if not user:
+            if not user and status != "asked":
                 return
-            result = without_typed(result, typed)
+            result = without_typed(result, typed, t.title)
         _ = self.history  # expire first
         self._history.append((self.clock.now(), t.title[:300], status, result[:400], user))
         del self._history[:-TASK_HISTORY]
@@ -1469,10 +1488,10 @@ class Session:
                 self.tasks.done(self.current)
                 self.current = None
         finally:
-            if self.job is None or self.job.done():
+            if self._lent_from is not None and self._lent_from[1].done():
                 # A job cancelled before its first step never put back a
                 # mode it borrowed (start_job); one that ran already did.
-                self.restore_mode()
+                self.restore_mode(self._lent_from[1])
             # Never leave the session busy for good, even when the caller is
             # cancelled while waiting.
             self.stopping = False
@@ -1534,6 +1553,7 @@ class Session:
             case "set_mode":
                 self.idle()
                 self.validate_mode(args["mode"])
+                self._lent_from = None  # the mode set here is the session's own now
                 self.mode = args["mode"]
                 return dict(mode=self.mode)
             case "stop":

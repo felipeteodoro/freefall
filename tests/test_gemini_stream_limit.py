@@ -74,3 +74,32 @@ def test_gemini_token_limit_is_not_a_completed_reply(monkeypatch, with_text, fal
             assert requests[-1].content == requests[0].content
 
     asyncio.run(run())
+
+
+@pytest.mark.parametrize(
+    "finish, reason",
+    [("SAFETY", "SAFETY"), ("RECITATION", "RECITATION"), ("OTHER", "OTHER"), ("x-y<z", "unknown"), (None, None)],
+)
+def test_only_stop_ends_a_gemini_reply(monkeypatch, finish, reason):
+    """Any other finish reason, or a stream that ends without one, is a reply
+    that stopped early: its text, then ReplyCutOff with the reason."""
+    last = {"content": {"parts": [{"text": "press cmd"}]}}
+    if finish:
+        last["finishReason"] = finish
+    events = [{"candidates": [{"content": {"parts": [{"text": "click 1 2\n"}]}}]}, {"candidates": [last]}]
+
+    def respond(request):
+        return httpx.Response(200, stream=SplitStream(*events), headers={"content-type": "text/event-stream"})
+
+    async def run():
+        provider = GeminiProvider("gemini-3.8-flash", "test", "https://example.invalid")
+        async with httpx.AsyncClient(transport=httpx.MockTransport(respond)) as client:
+            monkeypatch.setattr(_http, "client", lambda _: client)
+            stream = provider.stream([Message("user", "test")], max_tokens=32)
+            assert [await anext(stream), await anext(stream)] == ["click 1 2\n", "press cmd"]
+            with pytest.raises(ReplyCutOff) as cut:
+                await anext(stream)
+            assert cut.value.reason == (reason or "no finish reason")
+            assert provider.timing.done_at is None
+
+    asyncio.run(run())

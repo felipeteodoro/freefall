@@ -81,9 +81,10 @@ ENTERS = frozenset({"type", "el_type", "open"})
 # RunResult.error of a run that ended before steps it had already run twice
 # started a third time (server/session.py words it for the user).
 REPEATED_STEPS = "skipped a third attempt at the same steps"
-# Replies cut off at max_tokens in a row that end the run (ReplyCutOff): the
-# model is told after the first and continues; a second means the limit is
-# too low for this task.
+# Replies cut off in a row (ReplyCutOff: at max_tokens, or another early
+# stop) that end the run: the model is told after the first and continues; a
+# second means the limit is too low for this task, or the model keeps
+# stopping.
 MAX_CUT_OFFS = 2
 
 
@@ -333,7 +334,7 @@ class Brain:
         self._hold: asyncio.Event | None = None  # set = the next turn's commands may run
         self._turn_mutated = False
         self._model_failed = False  # the last turn ended because the model call failed
-        self._cut_off = False  # the last turn's reply stopped at max_tokens (ReplyCutOff)
+        self._cut_off = ""  # why the last turn's reply stopped early (ReplyCutOff.reason), "" = it did not
         self._cut_offs = 0  # turns in a row whose reply was cut off
         self.last_point = None  # PointResult of the last `point` line
         self._inspected = False  # guide: this turn asked to inspect, so another turn follows
@@ -1475,21 +1476,35 @@ class Brain:
                         self.feedback.append("Part of your reply was lost in transit; the lines after it did not run.")
                     else:
                         handle(parser.flush(), self.clock.now(), line_start)
-            except ReplyCutOff:
-                # The reply stopped at max_tokens. The lines it finished have
-                # run or are queued; its unfinished last line (`click 34` of
-                # `click 345 120`) never runs, and the model continues next
-                # turn. _run ends the task after MAX_CUT_OFFS in a row.
-                cut_off = self._cut_off = True
+            except ReplyCutOff as exc:
+                # The reply stopped before it ended (max_tokens, or another
+                # early stop). The lines it finished have run or are queued;
+                # its unfinished last line (`click 34` of `click 345 120`)
+                # never runs, and the model continues next turn. _run ends
+                # the task after MAX_CUT_OFFS in a row.
+                cut_off = True
+                self._cut_off = exc.reason or "unknown"
                 dropped = bool(parser.buffer.strip())
                 parser.buffer = ""
-                self.print(
-                    f"reply cut off at the token limit ({self.cfg.max_tokens})"
-                    + ("; its unfinished last line did not run" if dropped else "")
+                why = (
+                    f"cut off at the token limit ({self.cfg.max_tokens})"
+                    if self._cut_off == "max_tokens"
+                    else f"stopped before it ended ({self._cut_off})"
                 )
-                self._log("reply_cut_off", turn=turn, max_tokens=self.cfg.max_tokens, dropped_line=dropped)
+                self.print(f"reply {why}" + ("; its unfinished last line did not run" if dropped else ""))
+                self._log(
+                    "reply_cut_off",
+                    turn=turn,
+                    reason=self._cut_off,
+                    max_tokens=self.cfg.max_tokens,
+                    dropped_line=dropped,
+                )
                 self.feedback.append(
-                    "Your last reply was cut off at the output token limit"
+                    (
+                        "Your last reply was cut off at the output token limit"
+                        if self._cut_off == "max_tokens"
+                        else f"Your last reply stopped before it ended ({self._cut_off})"
+                    )
                     + ("; its unfinished last line did not run" if dropped else "")
                     + ". Confirmed commands shows what ran. Continue from the new screenshot with a short reply: "
                     "command lines only, no prose."
@@ -1923,6 +1938,7 @@ class Brain:
                 self._turn_mutated
                 and not self._refused_turn  # let the planner act on the refusal before judging completion
                 and not self._stroke_capped  # a drawing cut at the stroke limit is not finished
+                and not self._cut_off  # nor a reply that stopped before its last line
                 and self.cfg.early_done_threshold is not None
                 and self.decider is not None
                 and not self.cfg.dry_run
@@ -1939,7 +1955,7 @@ class Brain:
             self._turn_actions, self._repeat_blocked = [], []
             self._restarted = None
             changes0 = getattr(self.ring, "changes", None)
-            self._model_failed = self._cut_off = False
+            self._model_failed, self._cut_off = False, ""
             turn_task = asyncio.create_task(self._turn(turn))
             if early is not None:
                 try:
@@ -1973,16 +1989,18 @@ class Brain:
             # A reply cut off at max_tokens is unfinished: the model gets
             # another turn to continue, so it neither answered (guide) nor
             # asked. Lines after a `done` never run, so after one it is done.
-            cut_off = self._cut_off and self._done_summary is None
+            cut_off = bool(self._cut_off) and self._done_summary is None
             self._cut_offs = self._cut_offs + 1 if cut_off else 0
             if self._cut_offs >= MAX_CUT_OFFS:
                 result.status = "error"
                 result.error = (
                     f"{MAX_CUT_OFFS} replies in a row were cut off at the token limit "
                     f"(max_tokens {self.cfg.max_tokens}); raise max_tokens"
+                    if self._cut_off == "max_tokens"
+                    else f"{MAX_CUT_OFFS} replies in a row stopped before they ended ({self._cut_off})"
                 )
                 result.failed_model = str(getattr(self.provider, "name", "") or "the model")[:80]
-                self._log("cut_off_again", turn=turn, max_tokens=self.cfg.max_tokens)
+                self._log("cut_off_again", turn=turn, reason=self._cut_off, max_tokens=self.cfg.max_tokens)
                 break
             if (
                 not cut_off

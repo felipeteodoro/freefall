@@ -98,6 +98,7 @@ class GeminiProvider:
         retried = False
         while True:
             yielded = False
+            finished = False  # a candidate said STOP: the reply is complete
             try:
                 async for ev in sse_json(
                     url, headers=headers, payload=payload, timing=self.timing, base_url=self.base_url
@@ -121,12 +122,21 @@ class GeminiProvider:
                                 if not yielded:
                                     yielded = not retried or not text.isspace()
                                 yield text
-                        # A cutoff can arrive with the last fragment. Its text
-                        # is yielded (a line it ends is complete), but the
-                        # reply never ends normally: EOF must not complete an
-                        # unfinished last line (ReplyCutOff).
-                        if cand.get("finishReason") == "MAX_TOKENS":
+                        # A stop can arrive with the last fragment. Its text
+                        # is yielded (a line it ends is complete), but only
+                        # STOP ends the reply normally: after any other stop,
+                        # or none, EOF must not complete an unfinished last
+                        # line (ReplyCutOff).
+                        finish = cand.get("finishReason")
+                        if finish == "STOP":
+                            finished = True
+                        elif finish == "MAX_TOKENS":
                             raise ReplyCutOff("Gemini response cut off at the token limit (MAX_TOKENS)")
+                        elif finish:
+                            reason = re.sub(r"[^A-Z_]", "", str(finish))[:40] or "unknown"
+                            raise ReplyCutOff(f"Gemini response stopped early ({reason})", reason=reason)
+                if not finished:
+                    raise ReplyCutOff("Gemini response ended without a finish reason", reason="no finish reason")
             except ProviderError as exc:
                 if not yielded and _drop_thinking_for_retry(payload, exc):
                     retried = True

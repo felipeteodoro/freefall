@@ -5,14 +5,19 @@ made the cut-off reply a ProviderError, which ended the whole task. Now the
 lines the reply finished run, its unfinished last line never does (`click
 500 5` of `click 500 520`, `press cmd` of `press cmd+w`), and the planner is
 told on its next turn so it continues. A second cut-off reply in a row ends
-the task with an error that names the limit. No model, OS input or socket:
-the fake planner (or Gemini over a mock transport) and the dry-run backend.
+the task with an error that names the limit. A Gemini reply that stops for
+any other reason than STOP (SAFETY, RECITATION, OTHER, or no reason at all)
+is handled the same way, and the turn after a cut-off reply never ends the
+task by the early step_done check: its last line never ran. No model, OS
+input or socket: the fake planner (or Gemini over a mock transport) and the
+dry-run backend.
 """
 
 import asyncio
 import json
 
 import httpx
+import pytest
 
 from freefall.act.executor import Executor
 from freefall.act.quartz import DryRunBackend
@@ -28,28 +33,29 @@ from freefall.safety.gate import SafetyGate
 from freefall.safety.killswitch import KillSwitch
 from freefall.server.session import failure_message
 from freefall.types import Frame
-from test_brain import DISPLAY, make
+from test_brain import DISPLAY, _live, _screen_moves_after_each_action, make
 
 
 class CutOffProvider(FakeProvider):
     """The scripted replies; those marked in `cut` stop after their text, as
     a provider does at max_tokens (providers/base.py ReplyCutOff)."""
 
-    def __init__(self, script, cut):
+    def __init__(self, script, cut, reason="max_tokens"):
         super().__init__(script=script, chunk=5)
         self.cut = cut
+        self.reason = reason
 
     async def stream(self, messages, **kwargs):
         turn = len(self.calls)
         async for piece in super().stream(messages, **kwargs):
             yield piece
         if self.cut[min(turn, len(self.cut) - 1)]:
-            raise ReplyCutOff("response cut off at the token limit")
+            raise ReplyCutOff("response cut off", reason=self.reason)
 
 
-def run(script, cut, **cfg):
+def run(script, cut, reason="max_tokens", **cfg):
     brain, _, backend, _ = make("", **cfg)
-    brain.provider = provider = CutOffProvider(script, cut)
+    brain.provider = provider = CutOffProvider(script, cut, reason)
     result = asyncio.run(brain.run("close the tab"))
     return result, provider, backend
 
@@ -123,20 +129,58 @@ def test_a_cut_off_guide_answer_gets_another_turn():
     assert ran(result) == ['say "The Save button is top right."']
 
 
-def test_a_cut_off_gemini_reply_keeps_its_finished_lines(monkeypatch):
-    """End to end with the Gemini adapter: the cutoff arrives with the last
+def test_a_reply_that_stopped_for_another_reason_says_so():
+    result, provider, _ = run(["click 100 200\npress cmd", 'press cmd+w\ndone "closed"\n'], [True, False], "SAFETY")
+    assert result.status == "done" and ran(result) == ["click 100 200", "press cmd+w", 'done "closed"']
+    second = contexts(provider)[1]
+    assert "Your last reply stopped before it ended (SAFETY); its unfinished last line did not run." in second
+    result, provider, _ = run(["click 100 200\npress cmd"], [True], "no finish reason")
+    assert result.status == "error" and ran(result) == ["click 100 200", "click 100 200"]
+    assert result.error == "2 replies in a row stopped before they ended (no finish reason)"
+
+
+def test_the_turn_after_a_cut_off_reply_is_not_ended_by_the_early_done_check():
+    """Acting mode: step_done (0.85) would call the task done after the first
+    turn, but that reply was cut off before its Return: the planner gets its
+    turn and the Return runs."""
+    brain, _, backend, _ = _live("", decider=FakeDecider({"risk": 0, "step_done": 0.85}))
+    reply = 'click 640 760\ntype "chego as 10"\npress ret'
+    brain.provider = CutOffProvider([reply, 'press return\ndone "sent"\n'], [True, False])
+    _screen_moves_after_each_action(brain)
+    result = asyncio.run(brain.run("type chego as 10 in the notes box and press return"))
+    assert result.status == "done" and result.turns == 2 and result.summary == "sent"
+    assert ran(result) == ["click 640 760", 'type "chego as 10"', "press return", 'done "sent"']
+    assert sum(e.kind == "key_down" and e.key == "return" for e in backend.posted) == 1
+    # A complete reply still gets the early check: the task ends without a second turn.
+    brain, _, backend, _ = _live("", decider=FakeDecider({"risk": 0, "step_done": 0.85}))
+    brain.provider = CutOffProvider([reply + "urn\n", 'done "sent"\n'], [False])
+    _screen_moves_after_each_action(brain)
+    result = asyncio.run(brain.run("type chego as 10 in the notes box and press return"))
+    assert result.status == "done" and result.summary.startswith("verified complete by step_done")
+
+
+def gemini_event(text, finish=None):
+    cand = {"content": {"parts": [{"text": text}]}}
+    if finish:
+        cand["finishReason"] = finish
+    return f"data: {json.dumps({'candidates': [cand]})}\r\n\r\n".encode()
+
+
+@pytest.mark.parametrize(
+    "first",
+    [
+        gemini_event("click 100 2") + gemini_event("00\nclick 500 5", "MAX_TOKENS"),
+        gemini_event("click 100 2") + gemini_event("00\nclick 500 5", "SAFETY"),
+        gemini_event("click 100 2") + gemini_event("00\nclick 500 5", "RECITATION"),
+        gemini_event("click 100 2") + gemini_event("00\nclick 500 5", "OTHER"),
+        gemini_event("click 100 2") + gemini_event("00\nclick 500 5"),  # the stream just ended
+    ],
+    ids=["max-tokens", "safety", "recitation", "other", "no-reason"],
+)
+def test_a_cut_off_gemini_reply_keeps_its_finished_lines(monkeypatch, first):
+    """End to end with the Gemini adapter: the stop arrives with the last
     fragment, which finishes one line and starts another."""
-
-    def event(text, finish=None):
-        cand = {"content": {"parts": [{"text": text}]}}
-        if finish:
-            cand["finishReason"] = finish
-        return f"data: {json.dumps({'candidates': [cand]})}\r\n\r\n".encode()
-
-    replies = [
-        event("click 100 2") + event("00\nclick 500 5", "MAX_TOKENS"),
-        event('done "clicked"\n', "STOP"),
-    ]
+    replies = [first, gemini_event('done "clicked"\n', "STOP")]
     calls = []
 
     def respond(request):
@@ -169,4 +213,4 @@ def test_a_cut_off_gemini_reply_keeps_its_finished_lines(monkeypatch):
     # Grid points read as frame pixels: 100 200 is 128 166 on 1280x831.
     assert ran(result) == ["click 128 166 left", 'done "clicked"']  # never `click 500 5`
     assert [e.kind for e in backend.posted].count("mouse_down") == 1
-    assert CUT_NOTE in json.loads(calls[1].content)["contents"][-1]["parts"][-1]["text"]
+    assert "unfinished last line did not run" in json.loads(calls[1].content)["contents"][-1]["parts"][-1]["text"]
