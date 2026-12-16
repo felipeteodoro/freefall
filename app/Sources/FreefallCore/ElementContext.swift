@@ -20,6 +20,21 @@ public enum ElementContext {
             || subrole == "AXApplicationDialog" || subrole == "AXApplicationAlertDialog"
     }
 
+    /// How many ancestors the focus read walks up to tell web content apart
+    /// from an app's own controls (a page can be deep).
+    public static let focusWalkLimit = 64
+
+    /// Whether a focused element sits in web content, from its role and its
+    /// ancestors' roles (nearest first): true at or under an AXWebArea, where
+    /// the page sets every role and name (a page's "text field" may be a
+    /// compose box); false when the walk reached the window or the app
+    /// without one (a browser's address bar, a native field); nil when it
+    /// stopped before either (a very deep page, an app that did not answer).
+    public static func inWebContent(role: String, ancestors: [String], reachedTop: Bool) -> Bool? {
+        if role == "AXWebArea" || ancestors.contains("AXWebArea") { return true }
+        return reachedTop ? false : nil
+    }
+
     /// The dialog's title, then its texts, on one line and capped.
     public static func dialogText(title: String, texts: [String], limit: Int = dialogLimit) -> String {
         let parts = ([title] + texts).map { $0.split(whereSeparator: \.isWhitespace).joined(separator: " ") }

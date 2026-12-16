@@ -47,10 +47,13 @@ from ..safety.gate import (
     AX_FOCUS_FAILED,
     FOCUS_KEYS,
     MODIFIER_KEYS,
+    UNKNOWN_FOCUS,
     SafetyGate,
     Verdict,
+    focused_reason,
     has_line_break,
     leaves_field_at,
+    presses_return,
 )
 from ..safety.killswitch import KillSwitch
 from ..tasks import TaskStore
@@ -91,6 +94,28 @@ ACT_THROUGH_FUNCTIONS = (
 # submits the field's form or does nothing; it presses no button).
 # "field" and "combobox": the roles the Rust clients (Windows, Linux) report.
 TEXT_ROLES = {"AXTextField", "AXTextArea", "AXSearchField", "AXComboBox", "field", "combobox"}
+# A Space or Return whose focus was unknown when it was checked (an earlier
+# line of the same turn moved focus) waits this long, once the lines before
+# it ran, for the client's settled report of the focused element. Only a
+# text input in that report lets it be checked again with that element as
+# its target; anything else (a button, no report) still asks.
+FOCUS_WAIT_S = 3.0
+# Which reports let that line be checked again. A plain Return: a text
+# field, search field or combo box the client found outside any web page
+# (`web` false: browser chrome such as the address bar, which Chromium
+# reports as a combo box). A web page sets its controls' roles and names, so
+# a page's "text field" or "search field" may be a compose box where Return
+# sends; a text area (WhatsApp, Messages, Slack) is one. A plain Space or
+# typed words: a text field, search field or text area, where a space
+# presses nothing, and a combo box outside web pages; in a page a letter or
+# Space can pick an option of a select-only combo box. The gate's focus
+# floor (safety/gate.py focus_floor) agrees on every report.
+RECHECK_RETURN_ROLES = {"AXTextField", "AXSearchField", "AXComboBox"}  # outside web pages only
+RECHECK_SPACE_ROLES = {"AXTextField", "AXSearchField", "AXTextArea"}
+RECHECK_SPACE_OUTSIDE_PAGE_ROLES = {"AXComboBox"}
+# The floor for a line that needs a risk check while a confirmation nobody
+# answered is open (server/dispatch.py): it asks, whatever the score.
+HELD_BACK = "an earlier confirmation got no answer"
 
 # Lines that put text in or open something. Steps with one of them that run
 # again type the same text again or open another tab or window, so they are a
@@ -326,6 +351,16 @@ def field_kind(el: dict) -> str | None:
     if el.get("role") not in TEXT_ROLES:
         return None
     return "search" if is_search_field(el.get("role"), (el.get(k) for k in OWN_NAMES)) else "text"
+
+
+def rechecks(cmd: Command, el: dict) -> bool:
+    """Whether a plain Return or Space whose focus was unknown may be checked
+    again with `el`, the client's settled report, as its target."""
+    role = el.get("role")
+    outside_page = el.get("web") is False
+    if presses_return(cmd):
+        return role in RECHECK_RETURN_ROLES and outside_page
+    return role in RECHECK_SPACE_ROLES or (role in RECHECK_SPACE_OUTSIDE_PAGE_ROLES and outside_page)
 
 
 def moves_focus(cmd: Command) -> bool:
@@ -1048,6 +1083,72 @@ class Brain:
         (client.state `ax_focus`), as an element dict; None here."""
         return None
 
+    def focus_settles(self) -> bool:
+        """The client sends a settled focus report after each line, so an
+        unknown focus is worth waiting for (`_focus_after_wait`); False here."""
+        return False
+
+    async def _focus_after_wait(self, cmd: Command, frame: Frame, assessed: Verdict, plan: dict | None) -> Verdict:
+        """`assessed` asks only because the focused element was unknown when
+        the line was checked: an earlier line of this turn had moved focus
+        (`_plan` drops the client's report then), and the brain cannot name
+        what took it. The lines before this one have run now. Wait up to
+        FOCUS_WAIT_S for the client's report read after them
+        (`client_focus` decides whether it is fresh). Only an input
+        `rechecks` accepts (the address bar after Cmd+T, a search field, the
+        text area typed words go into) is checked again as the line's
+        target, against the newest screenshot: the decider with the task,
+        the name, dialog and focus floors, nothing skipped. Anything else
+        keeps the line asking, and the question names what Return or Space
+        would press, as the app names it. No report in time: unchanged.
+        Never turns an ask into an allow by itself."""
+        el = self.client_focus()
+        deadline = time.monotonic() + FOCUS_WAIT_S
+        while el is None and time.monotonic() < deadline and not self._stopping():
+            await asyncio.sleep(0.05)
+            el = self.client_focus()
+        if el is None or self._stopping():
+            return assessed
+        if not rechecks(cmd, el):
+            return Verdict("confirm", focused_reason(el), assessed.risk, assessed.decision_ms, assessed.backend)
+        self.print(f"  {cmd.raw}: focus is {element_describe(el)}, checking it again")
+        self._log("focus_recheck", line=cmd.raw, role=el.get("role"))
+        context = f"Task: {self.task}\nRecent: {'; '.join(self.confirmed[-4:])}"
+        held = (plan or {}).get("held", ())
+        # The lines before this one ran after `frame` was taken: the decider
+        # sees the screen they left next to the element they left focused.
+        newest = self.ring.newest() or frame
+        v = await self.gate.assess(cmd, newest, context, targets=[el], held=held, allow_fast=False)
+        if v.action == "confirm" and v.reason.startswith(("risk ", "no usable risk score", "target is ")):
+            # Asked on the score or the name: the question names the element.
+            v = Verdict("confirm", focused_reason(el), v.risk, v.decision_ms, v.backend)
+        return v
+
+    def _waits_for_focus(self, cmd: Command, assessed: Verdict, plan: dict | None) -> bool:
+        """Only a plain `press return` or `press space`, or typed words (no
+        line break, nothing that leaves the field first), that asks because
+        its focus is unknown, with no key held, live, with confirmations on,
+        a client that reports settled focus and no confirmation left
+        unanswered (the line asks anyway then)."""
+        if assessed.action != "confirm" or assessed.reason != UNKNOWN_FOCUS:
+            return False
+        if not self.gate.live or not self.gate.confirmations or not self.focus_settles() or self._holds_back():
+            return False
+        held = (plan or {}).get("held", ())
+        if self.gate.held_keys(held) or self.gate.mouse_held(held):
+            return False
+        if cmd.verb == "press":
+            return cmd.args["keys"] in (["return"], ["space"])
+        if cmd.verb == "type":
+            text = cmd.args["text"]
+            return not has_line_break(text) and leaves_field_at(text) < 0
+        return False
+
+    def _holds_back(self) -> bool:
+        """A confirmation nobody answered is open (server/dispatch.py): every
+        line that needs a risk check asks until the user answers one."""
+        return False
+
     def _note_focus_moved(self) -> None:
         """A line that may have moved keyboard focus just ran: older focus
         reports from the client no longer count."""
@@ -1270,7 +1371,12 @@ class Brain:
     async def _finalize(self, cmd: Command, assessed: Verdict) -> Verdict:
         """gate.finalize. In the CLI the user answers a confirmation at the
         terminal, and the input monitor sees those keys: while the prompt is
-        open they are the answer, not a takeover (`interrupt`)."""
+        open they are the answer, not a takeover (`interrupt`). While a
+        confirmation nobody answered is open (`_holds_back`), a line the
+        decider or the fast path allowed asks instead (HELD_BACK); lines
+        that need no risk check (cmd+t, a scroll) still run."""
+        if self._holds_back() and assessed.action == "allow" and (assessed.risk is not None or assessed.fast):
+            assessed = Verdict("confirm", HELD_BACK, assessed.risk, assessed.decision_ms, assessed.backend)
         confirm = self.gate.confirm
         if confirm is None or self.cfg.app_client:
             return await self.gate.finalize(cmd, assessed)
@@ -1378,8 +1484,20 @@ class Brain:
                 f"{cmd.as_written} refused: move the pointer to the start point first (move X Y), then hold mouse."
             )
         else:
-            verdict = await self._finalize(cmd, await assessment)
+            assessed = await assessment
+            if self._waits_for_focus(cmd, assessed, plan):
+                assessed = await self._focus_after_wait(cmd, frame, assessed, plan)
+                if self._stopping():
+                    # Stopped during the wait: skip it rather than ask.
+                    timing.extra["verdict"] = assessed.action
+                    self._skip_stopped(cmd, timing, held)
+                    return
+            verdict = await self._finalize(cmd, assessed)
         timing.extra["verdict"] = verdict.action
+        if verdict.unanswered or verdict.declined:
+            timing.extra["unanswered" if verdict.unanswered else "declined"] = True
+        if verdict.approved:
+            timing.extra["approved"] = True
         if verdict.fast:
             timing.extra["risk_backend"] = verdict.backend
         if verdict.risk is not None:
@@ -1390,7 +1508,10 @@ class Brain:
             if cmd.verb in draw.ALL_DRAW_VERBS:
                 self.draw_budget.release(cmd)
             timing.dispatched_t = self.clock.now()
-            self.confirmed.append(f"{cmd.as_written} (denied: {verdict.reason})")
+            # A confirmation's reason may quote the app (an element's name, a
+            # dialog): the planner reads only that it needed the user's OK.
+            why = "needed the user's OK" if verdict.unanswered or verdict.declined else verdict.reason
+            self.confirmed.append(f"{cmd.as_written} (denied: {why})")
             self.print(f"  DENIED {cmd.raw}: {verdict.reason}")
             self._finish_timing(timing)
             lets_go = cmd.verb == "release" and (

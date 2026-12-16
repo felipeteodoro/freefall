@@ -153,9 +153,11 @@ public final class ClientSession {
     public private(set) var live: LiveState?
     lazy var voice = VoicePlayer()
     var lastState: ClientState?
-    var lastFocus: (role: String, title: String, context: String)?
+    var lastFocus: (role: String, title: String, context: String, web: Bool?)?
     var lastFocusAfter: String?  // the last command run when `lastFocus` was read
+    var lastFocusSettled: Bool?  // `lastFocus` was read focusSettleS or more after that command
     var lastRanCmd: String?  // cmd_id of the last command this client finished
+    var lastRanAt: Double?  // when it finished (clock time)
     var seenCmds = SeenCommands()  // each cmd_id runs once per session
     var readingFocus = false
     var stateTimer: Timer?
@@ -269,7 +271,8 @@ public final class ClientSession {
         connection.connect()
         overlay?.model.onStop = { [weak self] in self?.userStop() }
         overlay?.model.onConfirm = { [weak self] id, ok in
-            self?.send(EventType.confirmReply, ConfirmReply(confirmID: id, approved: ok))
+            let timedOut = self?.overlay?.model.lastAnswerTimedOut == true
+            self?.send(EventType.confirmReply, ConfirmReply(confirmID: id, approved: ok, timedOut: timedOut ? true : nil))
         }
         overlay?.drawing.store.onEvent = { [weak self] e in
             guard let self, !self.stopped else { return }
@@ -609,37 +612,81 @@ public final class ClientSession {
         return name
     }
 
+    /// How long after a command a focus read counts as settled: the app had
+    /// time to move focus (a new tab's address bar, a sheet's default
+    /// button). The brain's FOCUS_REPORT_LAG_S.
+    static let focusSettleS = 1.2
+
+    static func focusSettled(ranAt: Double?, now: Double) -> Bool {
+        guard let ranAt else { return true }  // no command ran yet: nothing to settle
+        return now - ranAt >= focusSettleS
+    }
+
+    /// Whether the gate reads the focus of the executor's key target rather
+    /// than `AXSearch.app` (the target, else the frontmost app): Background
+    /// mode without a target, where keys go to the last app clicked or
+    /// opened (`Executor.keyTargetPID`), which can sit behind other windows.
+    /// The frontmost app's focus would then name the wrong element, or
+    /// nothing. With a target only the target is read; Drive keys go to the
+    /// frontmost app.
+    static func readsKeyTargetFocus(mode: InputMode, hasTarget: Bool) -> Bool {
+        !hasTarget && mode == .background
+    }
+
+    /// The app whose focused element the gate reads: where Space or Return would go.
+    func focusApp() -> NSRunningApplication? {
+        guard Self.readsKeyTargetFocus(mode: config.mode, hasTarget: config.targetApp != nil) else {
+            return AXSearch.app(target: config.targetApp, bound: capturer?.bound)
+        }
+        // Only called while not busy: no command is running on `work`, so
+        // the key target is not changing under this read.
+        guard let pid = executor.keyTargetPID(), pid != ProcessInfo.processInfo.processIdentifier else { return nil }
+        return NSRunningApplication(processIdentifier: pid)
+    }
+
     func publishState() {
-        let front = Apps.frontmost
-        let p = Displays.pointer
         guard !busy else { return }
-        let targetPID = config.targetApp.flatMap { t in capturer?.bound?.pid ?? ScreenCapturer.targetProcess(t)?.processIdentifier }
-        let frontName = Self.reportedFrontmost(name: front?.localizedName, pid: front?.processIdentifier,
-                                               hasTarget: config.isPrivate, targetPID: targetPID)
         // What Space or Return would press, for the brain's safety gate: read
-        // only from the app AX may read (the target, else the frontmost app),
-        // off the main thread so an app that hangs cannot stall the client;
-        // the next report carries it.
+        // only from the app keys go to (`focusApp`), off the main thread so
+        // an app that hangs cannot stall the client; the report goes out
+        // when the read is done.
         // Each read carries the last command that had run when it started
         // (`after_cmd`): the brain discards a read that a later focus-moving
-        // command may have made stale, however late the read arrives.
+        // command may have made stale, however late the read arrives. And
+        // `settled`: it started focusSettleS or more after that command, so
+        // the brain may trust an unchanged focus without another report.
         if AXPermission.trusted, !readingFocus {
             readingFocus = true
-            let app = AXSearch.app(target: config.targetApp, bound: capturer?.bound)
+            let app = focusApp()
             let after = lastRanCmd
+            let settled = Self.focusSettled(ranAt: lastRanAt, now: clock.now())
             DispatchQueue.global(qos: .utility).async { [weak self] in
                 let f = AXSearch.focus(of: app)
                 DispatchQueue.main.async {
-                    self?.lastFocus = f
-                    self?.lastFocusAfter = after
-                    self?.readingFocus = false
+                    guard let self else { return }
+                    self.lastFocus = f
+                    self.lastFocusAfter = after
+                    self.lastFocusSettled = settled
+                    self.readingFocus = false
+                    self.sendState()
                 }
             }
         }
+        sendState()
+    }
+
+    /// Sends the client state when it changed (the pointer only coarsely).
+    func sendState() {
+        guard !busy else { return }
+        let front = Apps.frontmost
+        let p = Displays.pointer
+        let targetPID = config.targetApp.flatMap { t in capturer?.bound?.pid ?? ScreenCapturer.targetProcess(t)?.processIdentifier }
+        let frontName = Self.reportedFrontmost(name: front?.localizedName, pid: front?.processIdentifier,
+                                               hasTarget: config.isPrivate, targetPID: targetPID)
         let focus = lastFocus
         let s = ClientState(held: executor.held.names, frontmostApp: frontName, pointerX: p.x.rounded(), pointerY: p.y.rounded(),
                             axFocus: focus.map { ($0.role, $0.title) }, focusContext: focus?.context,
-                            focusAfterCmd: lastFocusAfter)
+                            focusAfterCmd: lastFocusAfter, focusSettled: lastFocusSettled, focusWeb: focus.flatMap { $0.web })
         // Only on change, and the pointer only coarsely, to keep traffic low.
         var coarse = s
         coarse.pointer = .init(x: (p.x / 50).rounded() * 50, y: (p.y / 50).rounded() * 50)
@@ -1080,6 +1127,7 @@ public final class ClientSession {
         inFlight = nil
         busy = !queue.isEmpty
         lastRanCmd = cmd.cmd_id
+        lastRanAt = clock.now()
         send(EventType.commandResults, CommandResults(results: [commandResult(cmd, out)]))
         // The local note may name another app: log and show it, never send it.
         // While the model may see Freefall the pill can land in a frame, so

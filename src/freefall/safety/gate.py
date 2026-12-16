@@ -215,7 +215,40 @@ WINDOWS_SEND_COMBOS = [{"control", "return"}, {"option", "s"}]
 # element (the table element of the last `focus #N` / `type #N`, and the
 # client's `ax_focus` report).
 FOCUS_KEYS = {"return", "space"}
+# The floor for Space or Return (or typed text with a space or line break)
+# when nothing names what has keyboard focus.
+UNKNOWN_FOCUS = "the focused element is unknown"
 SAFE_KEYS = {"up", "down", "left", "right", "tab", "escape", "pageup", "pagedown", "home", "end"}
+# Keys that move focus (or the selection) before a Return or Space pressed
+# with them in one chord: what that Return or Space presses is unknown.
+FOCUS_MOVING_KEYS = SAFE_KEYS
+# Return in one of these submits its one line (an address bar, a search box).
+# Anywhere else it may send a message (a chat's compose text area) or press
+# what has focus, so it asks whatever the score. A web page sets its own
+# controls' roles: any input in a focus report that is in a web page, or
+# that could not tell (`web` true, server/dispatch.py client_focus), may be
+# a compose box, so it asks too, search fields included. Element-table
+# targets (the field the planner clicked or typed into) carry no `web`:
+# their role decides, as before. "field" and "combobox": the Rust clients'
+# text field and combo box, which come only from the element table.
+SINGLE_LINE_ROLES = {"AXTextField", "AXSearchField", "AXComboBox", "field", "combobox"}
+# Space in one of these types a space, or scrolls the page. On anything else
+# (a button, a checkbox, a link, a row) it may press it, so it asks.
+# "field", "combobox" and "document": the Rust clients' text roles.
+SPACE_SAFE_ROLES = {
+    "AXTextField",
+    "AXSearchField",
+    "AXTextArea",
+    "AXComboBox",
+    "AXWebArea",
+    "AXScrollArea",
+    "field",
+    "combobox",
+    "document",
+}
+# Space in a combo box in a web page (`web` true) may pick an option of a
+# select-only combo box, so it asks; outside one it types a space.
+PAGE_SPACE_UNSAFE_ROLES = {"AXComboBox"}
 
 
 def is_focus_key(cmd: Command) -> bool:
@@ -236,6 +269,60 @@ CHORD_MODIFIERS = {"cmd", "control", "option"}
 
 def has_line_break(text: str) -> bool:
     return any(ch in LINE_BREAKS for ch in text)
+
+
+def presses_return(cmd: Command) -> bool:
+    """`press` or `hold` of Return (alone or in a chord), or typed text with a
+    line break: it submits, sends or presses whatever has focus."""
+    if cmd.verb == "press":
+        return "return" in cmd.args["keys"]
+    if cmd.verb == "hold":
+        return cmd.args.get("key") == "return"
+    return cmd.verb in TEXT_VERBS and has_line_break(cmd.args["text"])
+
+
+def focused_reason(el: dict) -> str:
+    """The floor that names the focused element. Its role and name are the
+    app's (a web page sets both), so the question says so."""
+    return f"the focused element is {element_describe(el)}, as the app names it"
+
+
+def focus_floor(cmd: Command, targets: Sequence[dict], held: Iterable[str] = ()) -> str:
+    """Why Space or Return reaching the focused element asks whatever the
+    score, or "". `targets`: the focused elements as the brain knows them
+    (the client's report, the element of the last `focus #N` / `type #N`);
+    `held`: keys held down. Wherever the focus comes from:
+    - a chord with a key that moves focus first (tab+return, down+space)
+      presses something unknown;
+    - Return with another key (shift+return in a field) or under a held
+      key, Return in anything but a single-line input, and Return in an
+      input a focus report puts in a web page (or cannot place) may send or
+      press it;
+    - Space on anything but a text input or a page, or in a combo box in a
+      web page, may press it or pick an option.
+    Element commands carry their own element and are not checked here."""
+    if not presses_focus(cmd) or command_element(cmd):
+        return ""
+    if cmd.verb == "press":
+        keys = set(cmd.args["keys"])
+    elif cmd.verb == "hold":
+        keys = {cmd.args.get("key")}
+    else:
+        keys = set()
+    others = {_unside(k) for k in (keys - FOCUS_KEYS) | set(held)} - {"mouse"}
+    if others & FOCUS_MOVING_KEYS:
+        return UNKNOWN_FOCUS
+    sends = presses_return(cmd)
+    for el in targets:
+        role = str(el.get("role") or "")
+        # True on every focus report but one the client placed outside web
+        # content (client_focus); element-table targets have no `web`.
+        in_page = el.get("web") is True
+        if sends and (others or role not in SINGLE_LINE_ROLES or in_page):
+            return focused_reason(el)
+        if not sends and (role not in SPACE_SAFE_ROLES or (in_page and role in PAGE_SPACE_UNSAFE_ROLES)):
+            return focused_reason(el)
+    return ""
 
 
 def presses_focus(cmd: Command) -> bool:
@@ -433,6 +520,12 @@ class Verdict:
     decision_ms: float | None = None
     backend: str = ""
     fast: bool = False  # allowed by the fast path, without a decider call
+    # Denied because a confirmation got no answer (the countdown ran out, or
+    # the reply never came), or because the user said no to it; or allowed
+    # because the user said yes.
+    unanswered: bool = False
+    declined: bool = False
+    approved: bool = False
 
 
 def normalized_score(a: Answer, levels: int) -> float | None:
@@ -473,7 +566,7 @@ class SafetyGate:
         timeout_s: float = 2.5,
         mode: str = "mutating",
         levels: int = 5,
-        confirm: Callable[[Command, Verdict], Awaitable[bool]] | None = None,
+        confirm: Callable[[Command, Verdict], Awaitable[bool | None]] | None = None,
         live: bool = False,
         confirmations: bool = True,
         platform: str | None = None,
@@ -729,13 +822,13 @@ class SafetyGate:
             if why is not None:
                 return Verdict("allow", f"fast path: {why}", None, 0.0, "fast path", fast=True)
             score, ms, backend = await self.risk(cmd, frame, context, under, targets)
-            floor = self.floor(cmd, under, targets)
+            floor = self.floor(cmd, under, targets) or focus_floor(cmd, targets, self.held_keys(held))
             if not floor and presses_focus(cmd) and not command_element(cmd) and not targets and not under:
-                floor = "the focused element is unknown"
+                floor = UNKNOWN_FOCUS
             if not floor and cmd.verb in TEXT_VERBS and _tab_then_press(cmd.args["text"]):
                 # Tab moves focus mid-text; the space or line break after it
                 # presses whatever took focus.
-                floor = "the focused element is unknown"
+                floor = UNKNOWN_FOCUS
             if score is None:
                 # No usable score (a broken decider, see risk()): ask rather
                 # than read nothing as "no risk".
@@ -801,19 +894,23 @@ class SafetyGate:
         return None
 
     async def finalize(self, cmd: Command, v: Verdict) -> Verdict:
-        """Ask the user for confirmation in command order."""
+        """Ask the user for confirmation in command order. A confirm callback
+        that returns None got no answer (its countdown ran out): the line is
+        denied like a "no", and the verdict says it went unanswered."""
         v = self.ordered_verdict(cmd, v)
         if v.action == "confirm" and self.live:
-            ok = False
+            ok: bool | None = False
             if self.confirm is not None:
                 try:
                     ok = await self.confirm(cmd, v)
                 except Exception:
                     ok = False
             if ok:
-                v.action, v.reason = "allow", v.reason + " (confirmed by user)"
+                v.action, v.reason, v.approved = "allow", v.reason + " (confirmed by user)", True
+            elif ok is None:
+                v.action, v.reason, v.unanswered = "deny", v.reason + " (no answer)", True
             else:
-                v.action, v.reason = "deny", v.reason + " (not confirmed)"
+                v.action, v.reason, v.declined = "deny", v.reason + " (not confirmed)", True
         if v.action != "deny":
             if cmd.verb == "hold":
                 self.held.add(cmd.args["key"])

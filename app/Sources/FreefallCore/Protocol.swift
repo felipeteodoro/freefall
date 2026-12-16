@@ -394,9 +394,13 @@ public struct DrawEvent: Codable, Equatable, Sendable {
 public struct ConfirmReply: Codable, Equatable, Sendable {
     public var confirm_id: String
     public var approved: Bool
-    public init(confirmID: String, approved: Bool) {
+    /// true when the countdown ran out with no click. Still a no; the brain
+    /// tells the planner nobody answered rather than that the user declined.
+    public var timed_out: Bool?
+    public init(confirmID: String, approved: Bool, timedOut: Bool? = nil) {
         self.confirm_id = confirmID
         self.approved = approved
+        self.timed_out = approved ? nil : timedOut
     }
 }
 
@@ -406,27 +410,36 @@ public struct ClientState: Codable, Equatable, Sendable {
         public var y: Double
         public init(x: Double, y: Double) { self.x = x; self.y = y }
     }
-    /// The element with keyboard focus in the target app (the frontmost app
-    /// without a target): what Space or Return would press. `context` is the
-    /// title and text of the dialog around it. Never a field's value.
+    /// The element with keyboard focus in the app keys go to (the target
+    /// app; without one, Background mode's key target, else the frontmost
+    /// app): what Space or Return would press. `context` is the title and
+    /// text of the dialog around it. Never a field's value.
     public struct Focus: Codable, Equatable, Sendable {
         public var role: String
         public var title: String
         public var context: String?
         /// cmd_id of the last command the client had run when it read this focus.
         public var after_cmd: String?
+        /// The read started `ClientSession.focusSettleS` or more after that
+        /// command finished (or before any ran): the app had time to move focus.
+        public var settled: Bool?
+        /// The element is in web content (true), or the read reached its
+        /// window without passing a web area (false: an address bar, a native
+        /// control); nil when the read could not tell.
+        public var web: Bool?
     }
     public var held: [String]
     public var frontmost_app: String?
     public var pointer: Point
     public var ax_focus: Focus?
     public init(held: [String], frontmostApp: String?, pointerX: Double, pointerY: Double, axFocus: (role: String, title: String)? = nil,
-                focusContext: String? = nil, focusAfterCmd: String? = nil) {
+                focusContext: String? = nil, focusAfterCmd: String? = nil, focusSettled: Bool? = nil, focusWeb: Bool? = nil) {
         self.held = held
         self.frontmost_app = frontmostApp
         self.pointer = Point(x: pointerX, y: pointerY)
         let context = focusContext.flatMap { $0.trimmingCharacters(in: .whitespaces).isEmpty ? nil : $0 }
-        self.ax_focus = axFocus.map { Focus(role: $0.role, title: $0.title, context: context, after_cmd: focusAfterCmd) }
+        self.ax_focus = axFocus.map { Focus(role: $0.role, title: $0.title, context: context, after_cmd: focusAfterCmd,
+                                            settled: focusSettled, web: focusWeb) }
     }
 }
 

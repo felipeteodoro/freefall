@@ -180,6 +180,11 @@ public final class Executor {
         return nil
     }
 
+    /// Where a key line (no point: press, type, hold) goes now, for the
+    /// focus the safety gate reads; nil when keys would go nowhere yet
+    /// (`no_target_app`) or to an opened app that is not running yet.
+    public func keyTargetPID() -> pid_t? { targetPID(at: nil) }
+
     // MARK: - Execute
 
     public func execute(_ cmd: Command, mapping: Mapping?) -> ExecOutcome {

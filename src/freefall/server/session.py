@@ -307,6 +307,7 @@ class Session:
         # (SessionBrain); a focus report older than that does not count.
         self.focus_moved_t = 0.0
         self.focus_moved_serial = 0
+        self.focus_settles = False  # the client marks focus reads `settled`
         self.held = set()
         self.status = "Listening"
         self.fresh_after = None
@@ -781,6 +782,10 @@ class Session:
                 self.state.pop("ax_focus", None)
                 self.state.update(d)
                 self.state_t = time.monotonic()
+                if isinstance(d.get("ax_focus"), dict) and "settled" in d["ax_focus"]:
+                    # This client says when a focus read is settled (dispatch.client_focus):
+                    # a gate check may wait briefly for one instead of asking at once.
+                    self.focus_settles = True
                 if "drive_consent" in d:
                     self.consent = d["drive_consent"] is True
                     if not self.consent and self.mode == "drive":
@@ -793,7 +798,10 @@ class Session:
                         self.resolve(r["cmd_id"], r)
             case "confirm.reply":
                 if d["confirm_id"] != getattr(self, "cmd_id", None):
-                    self.resolve(d["confirm_id"], d["approved"] is True)
+                    # timed_out: the pill's countdown ran out with no click. It
+                    # is a "no" all the same (None: no answer, never approval).
+                    approved = d["approved"] is True
+                    self.resolve(d["confirm_id"], None if not approved and d.get("timed_out") is True else approved)
             case "computer.input.nack":
                 await self.stop()
                 if d.get("scope") == "escape":
