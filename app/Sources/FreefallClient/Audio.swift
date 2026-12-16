@@ -216,6 +216,10 @@ public final class MicStreamer {
     var converter: PCMConverter?
     var chunker = PCMChunker()
     let lock = NSLock()
+    /// Under `lock`: changes when a tap is closed (stop, rebuild). Each tap
+    /// hands its own over with every buffer, and a buffer from a closed tap
+    /// is dropped instead of landing after the tail or in the next recording.
+    var generation = 0
     /// When this recording's recent rebuilds (new engines) and restarts
     /// (same engine, same format) happened, in `now()` seconds.
     var rebuilds: [TimeInterval] = []
@@ -227,11 +231,14 @@ public final class MicStreamer {
     static let maxRestarts = 20
     static let rebuildWindow: TimeInterval = 10
     /// While the input reads 0 Hz: when that began. It is checked again every
-    /// `recheckEvery` until it has a format, or `rebuildWindow` has passed.
+    /// `recheckEvery` until it has a format, or `waitLimit` has passed:
+    /// `rebuildWindow` while recording, `startWait` when it read 0 Hz at start.
     var waitingSince: TimeInterval?
+    var waitLimit: TimeInterval = 0
     /// Changes whenever a wait begins or ends, so an old wait's checks stop.
     var waitID = 0
     static let recheckEvery: TimeInterval = 0.25
+    static let startWait: TimeInterval = 3
     /// Makes each engine (a fake in tests).
     var makeEngine: () -> MicEngine = { AVAudioEngine() }
     /// A monotonic clock in seconds (set by tests).
@@ -240,8 +247,6 @@ public final class MicStreamer {
     var toMain: (@escaping () -> Void) -> Void = MicStreamer.onMainRunLoop
     /// Runs a check on the main thread after a delay (tests run it by hand).
     var later: (TimeInterval, @escaping () -> Void) -> Void = MicStreamer.onMainRunLoop(after:_:)
-    /// Blocks the calling thread for a moment (tests skip it).
-    var pause: (TimeInterval) -> Void = { Thread.sleep(forTimeInterval: $0) }
     public var onChunk: ((Data) -> Void)?
     public var onLevel: ((Double) -> Void)?
     /// Called on the main thread when the streamer stops by itself while
@@ -307,16 +312,20 @@ public final class MicStreamer {
     public func start() throws {
         guard !running else { return }
         // Each press gets the whole budget: AirPods switch profile at the
-        // start of a press, and earlier presses' rebuilds must not end this one.
+        // start of a press, and earlier presses must not end this one.
         rebuilds.removeAll()
         restarts.removeAll()
+        locked { chunker = PCMChunker() }  // nothing carried over from an earlier press
+        let engine = prepare()
         do {
-            try open(newConverter: true)
-        } catch MicError.noInputFormat {
-            // Pressed again while a headset is still switching profiles: the
-            // input reads 0 Hz for a moment. Look once more.
-            pause(Self.recheckEvery)
-            try open(newConverter: true)
+            let format = try Self.tapFormat(for: engine.micInput)
+            try launch(engine, format, newConverter: true, orWait: Self.startWait)
+        } catch MicError.noInputFormat(let rate, let channels) {
+            // Pressed again while a headset still switches profiles: the
+            // input reads 0 Hz for a moment. Wait for it without blocking
+            // this thread; `onError` if it does not settle within `startWait`.
+            NSLog("Freefall: microphone input reads %@ Hz %@ ch at start; waiting for it to settle", "\(rate)", "\(channels)")
+            park(engine, for: Self.startWait)
         }
         running = true
     }
@@ -329,7 +338,12 @@ public final class MicStreamer {
         observer = nil
         tapped = nil
         running = false
-        if let tail = locked({ chunker.flush() }) { onChunk?(tail) }
+        // From here on a buffer the closed tap still hands over is dropped.
+        let tail = locked { () -> Data? in
+            generation &+= 1
+            return chunker.flush()
+        }
+        if let tail { onChunk?(tail) }
     }
 
     /// Ends a recording the streamer cannot keep going (the audio so far is
@@ -343,30 +357,58 @@ public final class MicStreamer {
     /// An engine that would not start; it is already closed.
     struct StartFailed: Error { let error: Error }
 
-    /// Opens a new engine on the chosen device and taps it at the hardware
-    /// format; `start` and every rebuild come through here. If the engine
-    /// does not start (a Bluetooth headset can move from A2DP to its call
-    /// profile while it starts), it is closed and one more new engine is
-    /// opened at the format the hardware reports then. On success the new
-    /// engine, its observer and tap format become the current ones.
-    func open(newConverter: Bool) throws {
+    /// A new engine on the chosen device. The device is chosen first: the
+    /// format read from the engine afterwards must be that device's own.
+    func prepare() -> MicEngine {
+        let engine = makeEngine()
+        if let deviceID { engine.useDevice(deviceID) }
+        return engine
+    }
+
+    /// Taps `engine` in `format` and starts it; `start` and every rebuild
+    /// come through here. If it does not start (a Bluetooth headset can move
+    /// from A2DP to its call profile meanwhile), it is closed and one more
+    /// new engine is opened at the format the hardware reports then; if that
+    /// reads 0 Hz, it waits up to `limit` for it. On success the engine, its
+    /// observer and tap format are the current ones.
+    func launch(_ engine: MicEngine, _ format: AVAudioFormat, newConverter: Bool, orWait limit: TimeInterval) throws {
         do {
-            try openEngine(newConverter: newConverter)
+            try run(engine, format, newConverter: newConverter)
         } catch let failed as StartFailed {
             NSLog("Freefall: microphone did not start (%@), trying a new engine", "\(failed.error)")
+            let again = prepare()
+            let format: AVAudioFormat
             do {
-                try openEngine(newConverter: newConverter)
-            } catch let again as StartFailed {
-                throw again.error
+                format = try Self.tapFormat(for: again.micInput)
+            } catch MicError.noInputFormat {
+                park(again, for: limit)
+                return
+            }
+            do {
+                try run(again, format, newConverter: newConverter)
+            } catch let failed as StartFailed {
+                throw failed.error
             }
         }
     }
 
-    func openEngine(newConverter: Bool) throws {
-        let engine = makeEngine()
-        // Choose the device first: the format read below must be its own.
-        if let deviceID { engine.useDevice(deviceID) }
-        let format = try tap(engine.micInput, newConverter: newConverter)
+    /// Taps `engine` in `format`, watches it and starts it; closes it if it
+    /// does not start. A new recording gets a new converter; a rebuild keeps
+    /// the one it has when it still reads the format (and so keeps the
+    /// resampler's held-back samples).
+    func run(_ engine: MicEngine, _ format: AVAudioFormat, newConverter: Bool) throws {
+        let input = engine.micInput
+        if newConverter || locked({ converter?.reads(format) != true }) {
+            guard let conv = PCMConverter(from: format) else { throw MicError.unsupportedFormat(Self.describe(format)) }
+            locked { converter = conv }
+        }
+        let client = input.outputFormat(forBus: 0)
+        NSLog("Freefall: microphone tap %@%@", Self.describe(format),
+              Self.fits(format, client) ? "" : " (the input node still reported \(Self.describe(client)))")
+        let generation = locked { self.generation }
+        input.installTap(onBus: 0, bufferSize: 1024, format: format) { [weak self] buf, _ in
+            self?.handle(buf, generation: generation)
+        }
         let observer = observe(engine)
         do {
             try engine.start()
@@ -381,20 +423,14 @@ public final class MicStreamer {
         tapped = format
     }
 
-    /// Reads the hardware format and taps `input` in it. A new recording gets
-    /// a new converter; a rebuild keeps the one it has when it still reads
-    /// the format (and so keeps the resampler's held-back samples).
-    func tap(_ input: MicInput, newConverter: Bool) throws -> AVAudioFormat {
-        let format = try Self.tapFormat(for: input)
-        if newConverter || locked({ converter?.reads(format) != true }) {
-            guard let conv = PCMConverter(from: format) else { throw MicError.unsupportedFormat(Self.describe(format)) }
-            locked { converter = conv }
-        }
-        let client = input.outputFormat(forBus: 0)
-        NSLog("Freefall: microphone tap %@%@", Self.describe(format),
-              Self.fits(format, client) ? "" : " (the input node still reported \(Self.describe(client)))")
-        input.installTap(onBus: 0, bufferSize: 1024, format: format) { [weak self] buf, _ in self?.handle(buf) }
-        return format
+    /// Keeps `engine` as the current one, watched but not tapped, while its
+    /// input reads 0 Hz, and waits up to `limit` for a format. The wait then
+    /// taps a new engine (`tapped` is nil, so with a new converter).
+    func park(_ engine: MicEngine, for limit: TimeInterval) {
+        self.engine = engine
+        observer = observe(engine)
+        tapped = nil
+        wait(on: engine, for: limit)
     }
 
     /// Watches `engine` for input changes. The engine's own queue posts them;
@@ -419,6 +455,8 @@ public final class MicStreamer {
         engine?.stop()
     }
 
+    /// Never call into an engine inside `body`: AVAudioEngine may wait for a
+    /// tap block that is itself waiting for the lock.
     func locked<T>(_ body: () throws -> T) rethrows -> T {
         lock.lock()
         defer { lock.unlock() }
@@ -456,13 +494,14 @@ public final class MicStreamer {
         return true
     }
 
-    /// The input changed under a running engine (a Bluetooth headset moving
-    /// to its call profile mid-press, a device unplugged), which stops the
-    /// engine. While the input reads 0 Hz, wait for it. When the tap still
-    /// fits, restart the engine. Otherwise close it and open a fresh engine
-    /// at the new hardware format, keeping the chunker and converter. Too
-    /// many restarts or rebuilds in a short time, or a rebuild that fails,
-    /// end the recording.
+    /// The input changed under the current engine (a Bluetooth headset moving
+    /// to its call profile mid-press, a device unplugged), which stops it.
+    /// While the input reads 0 Hz, wait for it. When the tap still fits,
+    /// restart the engine. Otherwise make a new engine and read its format;
+    /// at 0 Hz keep the old engine and wait, else close the old engine and
+    /// tap and start the new one, keeping the chunker and converter. Too many
+    /// restarts or rebuilds in a short time, or a rebuild that fails, end
+    /// the recording.
     func configurationChanged(_ changed: MicEngine) {
         guard running, changed === engine else { return }  // stopped, or an earlier engine
         let format: AVAudioFormat
@@ -472,54 +511,75 @@ public final class MicStreamer {
             if waitingSince == nil {
                 NSLog("Freefall: microphone input reads %@ Hz %@ ch; waiting for it to settle", "\(rate)", "\(channels)")
             }
-            wait(on: changed)
+            wait(on: changed, for: Self.rebuildWindow)
             return
         } catch {
             fail(error)
             return
         }
-        endWait()
         if let tapped, Self.fits(tapped, format) {
-            if changed.isRunning { return }  // nothing to do
+            if changed.isRunning { endWait(); return }  // nothing to do
             guard spend(&restarts, limit: Self.maxRestarts) else { fail(MicError.unstableInput); return }
-            if (try? changed.start()) != nil { return }
+            if (try? changed.start()) != nil { endWait(); return }
         }
         guard spend(&rebuilds, limit: Self.maxRebuilds) else { fail(MicError.unstableInput); return }
-        // Close the old engine before the new one taps and starts, so the
-        // two taps do not run side by side (the lock covers a buffer the old
-        // tap is still handling).
+        let fresh = prepare()
+        let next: AVAudioFormat
+        do {
+            next = try Self.tapFormat(for: fresh.micInput)
+        } catch MicError.noInputFormat {
+            // The headset moved again: nothing was rebuilt. Keep the old
+            // engine and its observer, and wait.
+            rebuilds.removeLast()
+            wait(on: changed, for: Self.rebuildWindow)
+            return
+        } catch {
+            fail(error)
+            return
+        }
+        // Close the old engine, and drop what its tap still hands over,
+        // before the new one taps and starts. Nothing tapped yet (a start at
+        // 0 Hz): this is the recording's first tap, with a new converter.
+        let newConverter = tapped == nil
         close(changed, observer)
+        locked { generation &+= 1 }
         engine = nil
         observer = nil
         tapped = nil
+        endWait()
         do {
-            try open(newConverter: false)
-            NSLog("Freefall: microphone input changed, tap %@", tapped.map(Self.describe) ?? "?")
+            try launch(fresh, next, newConverter: newConverter, orWait: Self.rebuildWindow)
+            NSLog("Freefall: microphone input changed, tap %@", tapped.map(Self.describe) ?? "none yet (waiting)")
         } catch {
             fail(error)
         }
     }
 
     /// The input reads 0 Hz (a headset switching profiles, a device
-    /// reconnecting): keep the stopped engine and its observer, and look at
-    /// the input again every `recheckEvery` until it has a format (or a
-    /// notice comes first). After `rebuildWindow` without one, end the
-    /// recording. Waiting spends none of the rebuild budget.
-    func wait(on changed: MicEngine) {
-        guard waitingSince == nil else { return }  // already looking
+    /// reconnecting): keep the engine and its observer, and look at the
+    /// input again every `recheckEvery` until it has a format (or a notice
+    /// comes first). After `limit` without one, end the recording. Waiting
+    /// spends none of the rebuild budget.
+    func wait(on changed: MicEngine, for limit: TimeInterval) {
+        guard waitingSince == nil else { return }  // already looking: one check is pending
         waitingSince = now()
+        waitLimit = limit
         waitID += 1
         recheck(changed, id: waitID)
     }
 
+    /// One look at a waiting input. While the same wait goes on, exactly one
+    /// more look is scheduled, whatever this one found.
     func recheck(_ waiting: MicEngine, id: Int) {
         later(Self.recheckEvery) { [weak self, weak waiting] in
-            guard let self, let waiting, self.waitID == id, let since = self.waitingSince else { return }
+            guard let self, let waiting, self.waitID == id, self.waitingSince != nil else { return }
             let hardware = waiting.micInput.inputFormat(forBus: 0)
             if Self.usable(sampleRate: hardware.sampleRate, channels: hardware.channelCount) {
                 self.configurationChanged(waiting)
-            } else if self.now() - since >= Self.rebuildWindow {
-                self.fail(MicError.noInputFormat(sampleRate: hardware.sampleRate, channels: hardware.channelCount))
+            }
+            guard self.waitID == id, let since = self.waitingSince else { return }  // the wait ended
+            if self.now() - since >= self.waitLimit {
+                self.fail(MicError.noInputFormat(sampleRate: 0, channels: 0))
             } else {
                 self.recheck(waiting, id: id)
             }
@@ -533,11 +593,15 @@ public final class MicStreamer {
     }
 
     /// Public so tests can feed generated buffers without a microphone.
-    public func handle(_ buf: AVAudioPCMBuffer) {
+    public func handle(_ buf: AVAudioPCMBuffer) { handle(buf, generation: nil) }
+
+    /// A buffer from the tap opened at `tapGeneration` (nil: always taken).
+    func handle(_ buf: AVAudioPCMBuffer, generation tapGeneration: Int?) {
         // After an input change the buffers arrive in the new format: convert
         // them with a matching converter. Output stays 24 kHz, so the chunker
         // carries on with what it holds.
         let (samples, chunks): ([Int16], [Data]) = locked {
+            if let tapGeneration, tapGeneration != generation { return ([], []) }  // its tap was closed
             if converter?.reads(buf.format) != true { converter = PCMConverter(from: buf.format) }
             guard let samples = converter?.convert(buf), !samples.isEmpty else { return ([], []) }
             return (samples, chunker.push(samples))

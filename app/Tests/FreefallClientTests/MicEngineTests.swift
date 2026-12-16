@@ -18,6 +18,11 @@ final class FakeHardware {
     private(set) var engines: [FakeEngine] = []
     /// What every engine did, in order ("tap 1", "start 2", "removeTap 1", "stop 1").
     var log: [String] = []
+    /// Runs on every engine call, before it is logged.
+    var onCall: ((String) -> Void)?
+    /// When set, each hardware read takes the next format from here instead
+    /// of `format` (the last one stays).
+    var reads: [AVAudioFormat] = []
     /// Checks MicStreamer scheduled with `later`, not yet run.
     var checks: [() -> Void] = []
 
@@ -36,7 +41,15 @@ final class FakeHardware {
         for c in now { c() }
     }
 
-    func format(for device: UInt32?) -> AVAudioFormat { device.flatMap { devices[$0] } ?? format }
+    func format(for device: UInt32?) -> AVAudioFormat {
+        if !reads.isEmpty { return reads.count > 1 ? reads.removeFirst() : reads[0] }
+        return device.flatMap { devices[$0] } ?? format
+    }
+
+    func record(_ call: String) {
+        onCall?(call)
+        log.append(call)
+    }
 }
 
 final class FakeInput: MicInput {
@@ -54,14 +67,14 @@ final class FakeInput: MicInput {
 
     func installTap(onBus bus: AVAudioNodeBus, bufferSize: AVAudioFrameCount, format: AVAudioFormat?,
                     block tapBlock: @escaping AVAudioNodeTapBlock) {
-        engine.hardware.log.append("tap \(engine.number)")
+        engine.hardware.record("tap \(engine.number)")
         if block != nil { doubleTaps += 1 }
         taps.append(format ?? outputFormat(forBus: bus))
         block = tapBlock
     }
 
     func removeTap(onBus bus: AVAudioNodeBus) {
-        engine.hardware.log.append("removeTap \(engine.number)")
+        engine.hardware.record("removeTap \(engine.number)")
         block = nil
     }
 
@@ -87,7 +100,7 @@ final class FakeEngine: MicEngine {
 
     func start() throws {
         starts += 1
-        hardware.log.append("start \(number)")
+        hardware.record("start \(number)")
         if !hardware.startFailures.isEmpty {
             let error = hardware.startFailures.removeFirst()
             hardware.whenStartFails?()
@@ -97,7 +110,7 @@ final class FakeEngine: MicEngine {
     }
 
     func stop() {
-        hardware.log.append("stop \(number)")
+        hardware.record("stop \(number)")
         isRunning = false
     }
 }
@@ -120,7 +133,6 @@ final class FakeEngine: MicEngine {
         mic.makeEngine = hw.make
         mic.toMain = { $0() }
         mic.later = { [unowned hw] _, check in hw.checks.append(check) }
-        mic.pause = { _ in }
         return mic
     }
 
@@ -248,20 +260,46 @@ final class FakeEngine: MicEngine {
         #expect(mic.running && hw.engines.count == 3)
     }
 
-    @Test func startLooksOnceMoreAfterAMomentAtZeroHz() throws {
-        // Pressed again right after a release: the headset still switches back.
-        let hw = FakeHardware(Self.zero)
+    @Test func startAtZeroHzWaitsWithoutBlocking() throws {
+        // Pressed again right after a release: the headset still switches
+        // back. start() returns at once with an engine and no tap, and the
+        // input is looked at again until it settles.
+        let hw = FakeHardware(Self.hfp)
         let mic = streamer(hw)
-        var pauses = 0
-        mic.pause = { [unowned hw] _ in pauses += 1; hw.format = Self.hfp }
         try mic.start()
-        #expect(pauses == 1 && mic.running && mic.tapped?.sampleRate == 24_000)
-        // An input that stays at 0 Hz still fails, after one look.
+        let earlier = try #require(mic.converter)
         mic.stop()
         hw.format = Self.zero
-        mic.pause = { _ in pauses += 1 }
-        #expect(throws: MicError.noInputFormat(sampleRate: 0, channels: 0)) { try mic.start() }
-        #expect(pauses == 2 && !mic.running)
+        try mic.start()
+        let first = try #require(hw.engines.last)
+        #expect(mic.running && mic.engine === first && mic.tapped == nil && first.input.block == nil && !first.isRunning)
+        #expect(hw.checks.count == 1)
+        hw.runChecks()  // still 0 Hz
+        #expect(hw.checks.count == 1 && mic.running)
+        hw.format = Self.hfp
+        hw.runChecks()
+        let second = try #require(hw.engines.last)
+        #expect(second !== first && mic.engine === second && second.isRunning && mic.tapped?.sampleRate == 24_000)
+        #expect(mic.converter !== earlier)  // the recording's first tap gets a new converter
+        #expect(hw.checks.isEmpty && mic.waitingSince == nil)
+    }
+
+    @Test func startAtZeroHzThatNeverSettlesSaysSo() throws {
+        let hw = FakeHardware(Self.zero)  // no microphone at all
+        let mic = streamer(hw)
+        var t = 0.0
+        mic.now = { t }
+        var errors: [MicError] = []
+        mic.onError = { errors.append($0 as! MicError) }
+        try mic.start()
+        var looks = 0
+        while !hw.checks.isEmpty && looks < 100 {
+            t += MicStreamer.recheckEvery
+            hw.runChecks()
+            looks += 1
+        }
+        #expect(looks == Int(MicStreamer.startWait / MicStreamer.recheckEvery))
+        #expect(!mic.running && mic.engine == nil && errors == [.noInputFormat(sampleRate: 0, channels: 0)])
     }
 
     // MARK: Input changes while recording
@@ -546,7 +584,304 @@ final class FakeEngine: MicEngine {
         #expect(samples > 24_000 - 1_920 && samples <= 24_000)  // ~1 s at 24 kHz
     }
 
-    // MARK: Threads
+    @Test func aCheckThatRacesBackToZeroKeepsWaiting() throws {
+        // The check sees a format, the read a moment later inside the change
+        // handling is 0 Hz again: the wait goes on, with one check pending.
+        let hw = FakeHardware(Self.hfp)
+        let mic = streamer(hw)
+        var t = 0.0
+        mic.now = { t }
+        var errors = 0
+        mic.onError = { _ in errors += 1 }
+        try mic.start()
+        hw.reads = [Self.zero, Self.hfp, Self.zero]  // notice, check, its handling; then 0 Hz
+        try notice(mic, hw)
+        #expect(hw.checks.count == 1)
+        t += MicStreamer.recheckEvery
+        hw.runChecks()
+        #expect(mic.running && hw.checks.count == 1 && mic.waitingSince != nil)
+        var looks = 0
+        while !hw.checks.isEmpty && looks < 100 {
+            t += MicStreamer.recheckEvery
+            hw.runChecks()
+            looks += 1
+        }
+        #expect(!mic.running && errors == 1)  // ended after the wait, and said so
+    }
+
+    @Test func aRebuildWhoseNewEngineReadsZeroWaitsOnTheOldEngine() throws {
+        let hw = FakeHardware(Self.a2dp)
+        let mic = streamer(hw)
+        var errors = 0
+        mic.onError = { _ in errors += 1 }
+        try mic.start()
+        let first = try #require(hw.engines.first)
+        let observer = try #require(mic.observer)
+        // The old engine reads the call profile, the new one 0 Hz (the headset moved again).
+        hw.reads = [Self.hfp, Self.zero]
+        try notice(mic, hw)
+        try #require(hw.engines.count == 2)
+        let dropped = hw.engines[1]
+        #expect(mic.running && errors == 0 && mic.engine === first && mic.observer === observer)
+        #expect(first.input.block != nil && dropped.input.taps.isEmpty && dropped.starts == 0)
+        #expect(mic.rebuilds.isEmpty && mic.waitingSince != nil && hw.checks.count == 1)
+        // It settles; the next check rebuilds.
+        hw.reads = []
+        hw.format = Self.hfp
+        hw.runChecks()
+        let last = try #require(hw.engines.last)
+        #expect(hw.engines.count == 3 && mic.engine === last && last.isRunning && mic.tapped?.sampleRate == 24_000)
+        #expect(first.input.block == nil && !first.isRunning && mic.waitingSince == nil)
+    }
+
+    @Test func aRetryEngineThatReadsZeroWaitsToo() throws {
+        // The new engine does not start, and the one tried next reads 0 Hz:
+        // that one is kept, untapped, and the recording waits on it.
+        let hw = FakeHardware(Self.a2dp)
+        let mic = streamer(hw)
+        var errors = 0
+        mic.onError = { _ in errors += 1 }
+        try mic.start()
+        hw.startFailures = [Failed()]
+        hw.reads = [Self.hfp, Self.hfp, Self.zero]  // the notice, the new engine, the retry
+        try notice(mic, hw)
+        try #require(hw.engines.count == 3)
+        let retry = hw.engines[2]
+        #expect(mic.running && errors == 0 && mic.engine === retry && mic.tapped == nil && mic.observer != nil)
+        #expect(retry.input.taps.isEmpty && hw.engines[0].input.block == nil && hw.engines[1].input.block == nil)
+        #expect(mic.waitingSince != nil && hw.checks.count == 1)
+        hw.reads = []
+        hw.format = Self.hfp
+        hw.runChecks()
+        let last = try #require(hw.engines.last)
+        #expect(hw.engines.count == 4 && mic.engine === last && last.isRunning && mic.tapped?.sampleRate == 24_000)
+        #expect(errors == 0 && mic.waitingSince == nil && hw.checks.isEmpty)
+    }
+
+    @Test func startWhoseRetryReadsZeroWaits() throws {
+        let hw = FakeHardware(Self.a2dp)
+        let mic = streamer(hw)
+        hw.startFailures = [Failed()]
+        hw.reads = [Self.a2dp, Self.zero]
+        try mic.start()
+        #expect(mic.running && mic.tapped == nil && mic.engine === hw.engines.last && hw.checks.count == 1)
+        hw.reads = []
+        hw.runChecks()
+        #expect(mic.tapped?.sampleRate == 48_000 && mic.engine?.isRunning == true)
+    }
+
+    @Test func aLateBufferFromAClosedTapIsDropped() throws {
+        let hw = FakeHardware(Self.a2dp)
+        let mic = streamer(hw)
+        var afterStop = 0
+        var stopped = false
+        mic.onChunk = { _ in if stopped { afterStop += 1 } }
+        try mic.start()
+        let first = try #require(hw.engines.first)
+        let oldTap = try #require(first.input.block)
+        // A rebuild: the old tap's late buffers do not swap the converter back.
+        try notice(mic, hw, to: Self.hfp)
+        let second = try #require(hw.engines.last)
+        for b in sine(Self.hfp, seconds: 0.05) { second.input.deliver(b) }
+        let pending = mic.chunker.pending
+        oldTap(sine(Self.a2dp, seconds: 0.05)[0], AVAudioTime(hostTime: 0))
+        #expect(mic.converter?.inputFormat.sampleRate == 24_000 && mic.chunker.pending == pending)
+        // After stop(): nothing after the tail, nothing into the next press.
+        let newTap = try #require(second.input.block)
+        mic.stop()
+        stopped = true
+        for b in sine(Self.hfp, seconds: 0.1) { newTap(b, AVAudioTime(hostTime: 0)) }
+        mic.handle(sine(Self.hfp, seconds: 0.01)[0])  // nor anything handed over between presses
+        #expect(!mic.chunker.pending.isEmpty)
+        try mic.start()
+        #expect(afterStop == 0 && mic.chunker.pending.isEmpty)
+    }
+
+    @Test func aWaitEndsWhenTheEngineRunsAgainByItself() throws {
+        // The input comes back in the tap's format and the engine is already
+        // running: nothing to do, and the wait is over (it does not time out
+        // and end a recording that works).
+        let hw = FakeHardware(Self.hfp)
+        let mic = streamer(hw)
+        var t = 0.0
+        mic.now = { t }
+        var errors = 0
+        mic.onError = { _ in errors += 1 }
+        try mic.start()
+        try notice(mic, hw, to: Self.zero)
+        let e = try #require(hw.engines.first)
+        hw.format = Self.hfp
+        e.isRunning = true
+        t += MicStreamer.recheckEvery
+        hw.runChecks()
+        #expect(mic.waitingSince == nil && hw.checks.isEmpty && mic.restarts.isEmpty)
+        t += 20
+        hw.runChecks()
+        #expect(mic.running && mic.engine === e && errors == 0)
+    }
+
+    @Test func aCheckFromAnEarlierWaitDoesNothingToTheNextOne() throws {
+        // Two waits in one recording: the first wait's check, still due, is
+        // not a second stream of checks for the new wait.
+        let hw = FakeHardware(Self.hfp)
+        let mic = streamer(hw)
+        try mic.start()
+        try notice(mic, hw, to: Self.zero)
+        try notice(mic, hw, to: Self.hfp)  // back: restarted, the wait is over
+        try notice(mic, hw, to: Self.zero)
+        #expect(hw.checks.count == 2 && mic.restarts.count == 1)
+        hw.format = Self.hfp
+        let old = hw.checks.removeFirst()
+        old()
+        #expect(mic.waitingSince != nil && mic.restarts.count == 1 && hw.checks.count == 1)
+        hw.runChecks()
+        #expect(mic.waitingSince == nil && mic.restarts.count == 2 && hw.checks.isEmpty)
+    }
+
+    @Test func restartsAreClearedOnStart() throws {
+        let hw = FakeHardware(Self.hfp)
+        let mic = streamer(hw)
+        try mic.start()
+        for _ in 0..<15 { try notice(mic, hw) }
+        mic.stop()
+        try mic.start()
+        for _ in 0..<15 { try notice(mic, hw) }
+        #expect(mic.running && mic.restarts.count == 15)
+    }
+
+    @Test func aStaleCheckDoesNothingInTheNextRecording() throws {
+        let hw = FakeHardware(Self.a2dp)
+        let mic = streamer(hw)
+        var errors = 0
+        mic.onError = { _ in errors += 1 }
+        var t = 0.0
+        mic.now = { t }
+        try mic.start()
+        try notice(mic, hw, to: Self.zero)
+        #expect(hw.checks.count == 1)
+        mic.stop()
+        hw.format = Self.hfp
+        try mic.start()
+        let current = mic.engine
+        t += 20
+        hw.format = Self.zero  // even if the input reads 0 Hz again
+        hw.runChecks()
+        #expect(mic.running && mic.engine === current && errors == 0 && hw.checks.isEmpty)
+    }
+
+    @Test func onErrorCanStartAgain() throws {
+        let hw = FakeHardware(Self.a2dp)
+        let mic = streamer(hw)
+        mic.onError = { _ in try? mic.start() }
+        try mic.start()
+        hw.startFailures = [Failed(), Failed()]
+        try notice(mic, hw, to: Self.hfp)
+        let running = hw.engines.filter { $0.isRunning }
+        #expect(mic.running && running.count == 1 && mic.engine === running.first)
+        #expect(hw.engines.filter { $0.input.block != nil }.count == 1)
+    }
+
+    // MARK: Threads and the lock
+
+    @Test func callbacksRunOutsideTheLock() throws {
+        let hw = FakeHardware(Self.a2dp)
+        let mic = streamer(hw)
+        var heldInChunk = 0
+        var heldInLevel = 0
+        var calls = 0
+        mic.onChunk = { _ in
+            calls += 1
+            if mic.lock.try() { mic.lock.unlock() } else { heldInChunk += 1 }
+        }
+        mic.onLevel = { _ in if mic.lock.try() { mic.lock.unlock() } else { heldInLevel += 1 } }
+        try mic.start()
+        let e = try #require(hw.engines.first)
+        for b in sine(Self.a2dp, seconds: 0.21) { e.input.deliver(b) }
+        mic.stop()  // the tail too
+        #expect(calls >= 6 && heldInChunk == 0 && heldInLevel == 0)
+    }
+
+    @Test func engineCallsAreNeverMadeUnderTheLock() throws {
+        // AVAudioEngine may wait for a tap block that waits for the lock.
+        let hw = FakeHardware(Self.a2dp)
+        let mic = streamer(hw)
+        var underLock: [String] = []
+        hw.onCall = { call in if mic.lock.try() { mic.lock.unlock() } else { underLock.append(call) } }
+        try mic.start()
+        try notice(mic, hw, to: Self.hfp)
+        hw.startFailures = [Failed()]
+        try notice(mic, hw, to: Self.a2dp)
+        mic.stop()
+        #expect(hw.engines.count == 4 && hw.log.count >= 10 && underLock.isEmpty)
+    }
+
+    @Test func stopTakesTheLockBeforeSendingTheTail() throws {
+        // A buffer still being handled on the tap's thread holds the lock:
+        // the tail waits for it.
+        nonisolated(unsafe) let hw = FakeHardware(Self.a2dp)
+        nonisolated(unsafe) let mic = streamer(hw)
+        let box = Box()
+        mic.onChunk = { _ in box.add() }
+        try mic.start()
+        hw.engines[0].input.deliver(sine(Self.a2dp, seconds: 0.01)[0])
+        let done = DispatchSemaphore(value: 0)
+        mic.lock.lock()
+        DispatchQueue.global().async {
+            mic.stop()
+            done.signal()
+        }
+        Thread.sleep(forTimeInterval: 0.1)
+        #expect(box.value == 0)
+        mic.lock.unlock()
+        done.wait()
+        #expect(box.value == 1)
+    }
+
+    @Test func buffersOnAnotherThreadDuringRebuildsAndPresses() throws {
+        let hw = FakeHardware(Self.a2dp)
+        let mic = streamer(hw)
+        let box = Box()
+        mic.onChunk = { _ in box.add() }
+        try mic.start()
+        nonisolated(unsafe) let m = mic
+        nonisolated(unsafe) let a = sine(Self.a2dp, seconds: 0.5)
+        nonisolated(unsafe) let h = sine(Self.hfp, seconds: 0.5)
+        let flag = Box()
+        let handled = Box()
+        let done = DispatchSemaphore(value: 0)
+        DispatchQueue.global().async {
+            var i = 0
+            while flag.value == 0 {
+                m.handle(i % 2 == 0 ? a[i % a.count] : h[i % h.count])
+                handled.add()
+                i += 1
+                usleep(100)  // the lock is not fair: leave the main side a moment
+            }
+            done.signal()
+        }
+        var t = 0.0
+        mic.now = { t }
+        for k in 0..<80 {
+            // Interleave: one more buffer on the other thread per step here.
+            let seen = handled.value
+            var spins = 0
+            while handled.value == seen && spins < 20_000 {
+                usleep(50)
+                spins += 1
+            }
+            t += 3
+            if k % 20 == 19 {
+                mic.stop()
+                try mic.start()
+            }
+            try notice(mic, hw, to: hw.format.sampleRate == 48_000 ? Self.hfp : Self.a2dp)
+        }
+        flag.add()
+        done.wait()
+        mic.stop()
+        #expect(box.value > 0 && mic.chunker.pending.isEmpty)
+    }
+
 
     final class Box: @unchecked Sendable {
         let lock = NSLock()
