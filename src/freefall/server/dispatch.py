@@ -5,6 +5,7 @@ import math
 import uuid
 from contextlib import suppress
 from io import BytesIO
+from urllib.parse import urlsplit
 
 from PIL import Image
 from .. import draw
@@ -14,6 +15,7 @@ from ..brain.loop import STOPPED_BEFORE_SEND, Brain
 from ..clock import ActionTiming
 from ..commands import COORD_VERBS, ELEMENT_REF_VERBS, GUIDE_VERBS, MUTATING, Command, describe_command, parse_line
 from ..elements import _clean_text
+from ..open_links import instant_link
 from ..act.keys import normalize_key
 from ..safety.gate import MODIFIER_KEYS, SafetyGate, _unside
 from ..tasks.routines import Recording
@@ -326,6 +328,12 @@ RECOVERY_HINTS = {
     "and ask the user to switch to Drive mode.",
 }
 MAX_RECOVERIES = 2  # refusals in a row before the task stops
+# Confirmations nobody answered that become planner feedback in one run
+# (Background mode). Counted apart from MAX_RECOVERIES and reset only by a
+# confirmation the user answered: the other lines of a block the planner
+# writes again (cmd+t, type the URL) run fine, and must not let it open
+# another tab and show another pill every turn while the user is away.
+MAX_UNANSWERED_RETRIES = 1
 FOCUS_REPORT_LAG_S = 1.2  # a client.state this long after a focus move reflects it
 
 
@@ -351,10 +359,32 @@ UNANSWERED_FEEDBACK = (
 )
 
 
+def _open_name(text) -> str:
+    """What an `open` line opens, for the user's status and History: a web
+    link by its host only (a path or query can carry a token), an app by its
+    name; any other link or a path as "…"."""
+    link = instant_link(text) if isinstance(text, str) else None
+    if link is not None:
+        try:
+            parts = urlsplit(link)
+            host = parts.hostname if parts.scheme.lower() in ("http", "https") else None
+        except ValueError:
+            host = None
+        return f"open {host}" if host else 'open "…"'
+    if not isinstance(text, str) or any(c in text for c in "/\\~:") or len(text) > 60:
+        return 'open "…"'
+    return f'open "{text}"'
+
+
 def line_name(cmd) -> str:
-    """The line for the user's status and History: typed text is left out."""
+    """The line for the user's status and History: typed text is left out,
+    and an opened link shows only its host."""
     if cmd.verb in ("type", "el_type"):
         return 'type "…"' if cmd.verb == "type" else f'type #{cmd.args.get("el")} "…"'
+    if cmd.verb == "open":
+        return _open_name(cmd.args.get("text"))
+    if isinstance(cmd.args.get("text"), str):
+        return f'{cmd.verb} "…"'
     return cmd.raw if len(cmd.raw) <= 80 else cmd.raw[:79] + "…"
 
 
@@ -381,6 +411,7 @@ def client_to_session(at, frame):
 class SessionBrain(Brain):
     recording: Recording | None = None
     _recoveries = 0
+    _unanswered = 0  # confirmations nobody answered that became feedback this run
     stops_on_refused_line = False  # _dispatch below stops or recovers on each line
 
     def __init__(self, *args, **kwargs):
@@ -492,6 +523,8 @@ class SessionBrain(Brain):
                     await s.emit("computer.safety.finished", cmd_id=cmd_id, withdrawn=True)
         timing.extra["cmd_id"] = s.cmd_id
         await self.report(timing)
+        if timing.extra.get("approved"):
+            self._unanswered = 0  # the user is there: a later pill nobody answers may be retried once again
         if timing.extra.get("repeat_skipped") or timing.extra.get("skipped"):
             # The repeat guard skipped it, or a stop landed while it was gated
             # and it was never sent: the stop or interrupt already in force
@@ -520,12 +553,13 @@ class SessionBrain(Brain):
                 not error
                 and timing.extra.get("unanswered")
                 and s.mode == "background"
-                and self._recoveries < MAX_RECOVERIES
+                and self._unanswered < MAX_UNANSWERED_RETRIES
             ):
                 # Nobody answered the confirmation: the line did not run and
                 # nothing was approved. In Background mode the planner gets
-                # that as feedback; the next turn that needs it asks again.
-                self._recoveries += 1
+                # that as feedback once; the next turn that needs it asks
+                # again, and if that one goes unanswered too the task stops.
+                self._unanswered += 1
                 self.feedback.append(UNANSWERED_FEEDBACK.format(line=cmd.as_written))
             else:
                 self.killswitch.trigger(stop_reason(cmd, error, timing.extra))

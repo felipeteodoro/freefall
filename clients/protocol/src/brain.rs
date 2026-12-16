@@ -128,6 +128,9 @@ pub struct TaskAction {
 pub struct ConfirmReply {
     pub confirm_id: String,
     pub approved: bool,
+    /// The countdown ran out with no click: still a no, never an approval.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub timed_out: Option<bool>,
 }
 
 #[derive(Serialize, Deserialize, Debug, Clone, Copy, PartialEq)]
@@ -147,6 +150,9 @@ pub struct AxFocus {
     pub context: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub after_cmd: Option<String>,
+    /// The read started at least 1.2 s after `after_cmd` finished.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub settled: Option<bool>,
 }
 
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]

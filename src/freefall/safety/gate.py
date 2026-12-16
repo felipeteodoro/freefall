@@ -421,9 +421,11 @@ class Verdict:
     backend: str = ""
     fast: bool = False  # allowed by the fast path, without a decider call
     # Denied because a confirmation got no answer (the countdown ran out, or
-    # the reply never came), or because the user said no to it.
+    # the reply never came), or because the user said no to it; or allowed
+    # because the user said yes.
     unanswered: bool = False
     declined: bool = False
+    approved: bool = False
 
 
 def normalized_score(a: Answer, levels: int) -> float | None:
@@ -804,7 +806,7 @@ class SafetyGate:
                 except Exception:
                     ok = False
             if ok:
-                v.action, v.reason = "allow", v.reason + " (confirmed by user)"
+                v.action, v.reason, v.approved = "allow", v.reason + " (confirmed by user)", True
             elif ok is None:
                 v.action, v.reason, v.unanswered = "deny", v.reason + " (no answer)", True
             else:

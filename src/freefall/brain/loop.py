@@ -50,6 +50,7 @@ from ..safety.gate import (
     UNKNOWN_FOCUS,
     SafetyGate,
     Verdict,
+    has_line_break,
     leaves_field_at,
 )
 from ..safety.killswitch import KillSwitch
@@ -86,7 +87,14 @@ TEXT_ROLES = {"AXTextField", "AXTextArea", "AXSearchField", "AXComboBox", "field
 # text input in that report lets it be checked again with that element as
 # its target; anything else (a button, no report) still asks.
 FOCUS_WAIT_S = 3.0
-TYPING_ROLES = {"AXTextField", "AXTextArea", "AXSearchField"}
+# Return (or a typed line break) is checked again only in a single-line
+# input, where it submits that line: the address bar (Chromium reports it as
+# a combo box) and search boxes. Never in a text area: in a chat or compose
+# box (WhatsApp, Messages, Slack) Return sends, so it keeps asking, named.
+SINGLE_LINE_ROLES = {"AXTextField", "AXSearchField", "AXComboBox"}
+# A Space with no Return (`press space`, typed words) types a space in any
+# text input, a text area included: it presses nothing there.
+SPACE_ROLES = SINGLE_LINE_ROLES | {"AXTextArea"}
 
 # Lines that put text in or open something. Steps with one of them that run
 # again type the same text again or open another tab or window, so they are a
@@ -97,6 +105,16 @@ ENTERS = frozenset({"type", "el_type", "open"})
 # RunResult.error of a run that ended before steps it had already run twice
 # started a third time (server/session.py words it for the user).
 REPEATED_STEPS = "skipped a third attempt at the same steps"
+
+
+def presses_return(cmd: Command) -> bool:
+    """`press` or `hold` of Return, or typed text with a line break: it
+    submits, or sends, whatever has focus."""
+    if cmd.verb == "press":
+        return "return" in cmd.args["keys"]
+    if cmd.verb == "hold":
+        return cmd.args.get("key") == "return"
+    return cmd.verb in TEXT_VERBS and has_line_break(cmd.args["text"])
 
 
 def moves_focus(cmd: Command) -> bool:
@@ -702,11 +720,12 @@ class Brain:
         FOCUS_WAIT_S for the client's report read after them
         (`client_focus` decides whether it is fresh). A text input in it
         (the address bar after Cmd+T, the field just typed into) is checked
-        again as the line's target: the decider with the task, the name and
-        dialog floor, nothing skipped. A button or anything else keeps the
-        line asking, and the question names what Return or Space would
-        press. No report in time: unchanged. Never turns an ask into an
-        allow by itself."""
+        again as the line's target, against the newest screenshot: the
+        decider with the task, the name and dialog floor, nothing skipped.
+        Return only in a single-line input (SINGLE_LINE_ROLES): in a text
+        area it may send a message. Anything else keeps the line asking, and
+        the question names what Return or Space would press. No report in
+        time: unchanged. Never turns an ask into an allow by itself."""
         el = self.client_focus()
         deadline = time.monotonic() + FOCUS_WAIT_S
         while el is None and time.monotonic() < deadline and not self._stopping():
@@ -714,14 +733,17 @@ class Brain:
             el = self.client_focus()
         if el is None or self._stopping():
             return assessed
-        if el.get("role") not in TYPING_ROLES:
+        if el.get("role") not in (SINGLE_LINE_ROLES if presses_return(cmd) else SPACE_ROLES):
             why = self.gate.floor(cmd, "", [el]) or f"the focused element is {element_describe(el)}"
             return Verdict("confirm", why, assessed.risk, assessed.decision_ms, assessed.backend)
         self.print(f"  {cmd.raw}: focus is {element_describe(el)}, checking it again")
         self._log("focus_recheck", line=cmd.raw, role=el.get("role"))
         context = f"Task: {self.task}\nRecent: {'; '.join(self.confirmed[-4:])}"
         held = (plan or {}).get("held", ())
-        return await self.gate.assess(cmd, frame, context, targets=[el], held=held, allow_fast=False)
+        # The lines before this one ran after `frame` was taken: the decider
+        # sees the screen they left next to the element they left focused.
+        newest = self.ring.newest() or frame
+        return await self.gate.assess(cmd, newest, context, targets=[el], held=held, allow_fast=False)
 
     def _waits_for_focus(self, cmd: Command, assessed: Verdict) -> bool:
         """Only a line that asks because its focus is unknown, live, with
@@ -1067,10 +1089,17 @@ class Brain:
             assessed = await assessment
             if self._waits_for_focus(cmd, assessed):
                 assessed = await self._focus_after_wait(cmd, frame, assessed, plan)
+                if self._stopping():
+                    # Stopped during the wait: skip it rather than ask.
+                    timing.extra["verdict"] = assessed.action
+                    self._skip_stopped(cmd, timing, held)
+                    return
             verdict = await self._finalize(cmd, assessed)
         timing.extra["verdict"] = verdict.action
         if verdict.unanswered or verdict.declined:
             timing.extra["unanswered" if verdict.unanswered else "declined"] = True
+        if verdict.approved:
+            timing.extra["approved"] = True
         if verdict.fast:
             timing.extra["risk_backend"] = verdict.backend
         if verdict.risk is not None:
