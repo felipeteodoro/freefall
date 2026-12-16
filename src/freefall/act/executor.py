@@ -27,6 +27,10 @@ class ExecResult:
     posted_client_t: float | None = None
     injected: bool = False
     error: str | None = None
+    # What a remote client says the line did (its result's `observed`): only
+    # `via` (ax-focus, ax-press, pid-events, ...) and the element's `role`.
+    # Empty for local input.
+    observed: dict[str, str] = field(default_factory=dict)
 
 
 class Executor:

@@ -76,6 +76,25 @@ import Testing
         #expect(conv.converter.channelMap == [0])  // a discrete microphone keeps its first channel
     }
 
+    @Test func anUnlabelledHardwareLayoutStillRecords() throws {
+        // A 4-channel interface reporting Unknown|4 on its hardware side: the
+        // tap keeps that label, and the first channel must still come through.
+        let layout = try #require(AVAudioChannelLayout(layoutTag: kAudioChannelLayoutTag_Unknown | 4))
+        let tap = try MicStreamer.tapFormat(hardware: AVAudioFormat(standardFormatWithSampleRate: 48_000, channelLayout: layout))
+        #expect(tap.channelCount == 4 && tap.channelLayout?.layoutTag == kAudioChannelLayoutTag_Unknown | 4)
+        let b = try #require(AVAudioPCMBuffer(pcmFormat: tap, frameCapacity: 4_800))
+        b.frameLength = 4_800
+        for i in 0..<4_800 { b.floatChannelData![0][i] = 0.3 * Float(sin(2 * .pi * 220 * Double(i) / 48_000)) }
+        let mic = MicStreamer()
+        var chunks: [Data] = []
+        mic.onChunk = { chunks.append($0) }
+        mic.handle(b)
+        #expect(mic.converter?.converter.channelMap == [0])
+        #expect(chunks.count >= 2)
+        let samples = chunks.flatMap { d in stride(from: 0, to: d.count, by: 2).map { Int16(bitPattern: UInt16(d[$0]) | UInt16(d[$0 + 1]) << 8) } }
+        #expect(AudioLevel.rms(samples) > 0.1)
+    }
+
     // MARK: Any rate in, 24 kHz chunks out
 
     @Test(arguments: [16_000.0, 24_000.0, 44_100.0, 48_000.0])
@@ -136,7 +155,7 @@ import Testing
     @Test func aChangeOnAStoppedStreamerIsIgnored() {
         let mic = MicStreamer()
         mic.configurationChanged(AVAudioEngine())  // a late notification after stop
-        #expect(!mic.running && mic.engine == nil && mic.rebuilds == 0)
+        #expect(!mic.running && mic.engine == nil && mic.rebuilds.isEmpty && mic.restarts.isEmpty)
         mic.stop()  // not running: nothing to flush, nothing sent
     }
 }

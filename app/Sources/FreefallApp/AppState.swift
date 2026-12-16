@@ -362,6 +362,8 @@ final class AppState: ObservableObject {
     var session: ClientSession?
     let mic = MicStreamer()
     var audioSeq: UInt32 = 0
+    /// Audio chunks sent in the current push to talk.
+    var pressChunks = 0
     var confirmStarted: [String: Date] = [:]
     /// The brain session task and command ids belong to (set on connect).
     var brainSession: String?
@@ -433,6 +435,7 @@ final class AppState: ObservableObject {
         Theme.Buddy.speed = cursorSpeed  // didSet does not run in init
         overlay.drawing.setVisibleToModel(drawingsVisible)
         if !drawingOn { overlay.drawing.store.setPaused(true) }
+        mic.onError = { [weak self] _ in self?.microphoneStopped() }
     }
 
     /// macOS's own shortcut table and enabled keyboards (read-only preferences).
@@ -943,11 +946,8 @@ final class AppState: ObservableObject {
         if session == nil || status != .connected { connect() }
         session?.resumeInput()
         mic.onLevel = { [weak self] lv in DispatchQueue.main.async { self?.overlay.model.setMicLevel(lv) } }
-        mic.onChunk = { [weak self] c in
-            guard let self else { return }
-            self.audioSeq &+= 1
-            self.session?.sendAudio(c, seq: self.audioSeq)
-        }
+        pressChunks = 0
+        mic.onChunk = { [weak self] c in self?.sendPressAudio(c) }
         mic.deviceID = chosenMicrophone
         do {
             try mic.start()
@@ -958,12 +958,44 @@ final class AppState: ObservableObject {
         }
     }
 
+    /// One chunk of the press's audio to the brain.
+    func sendPressAudio(_ chunk: Data) {
+        audioSeq &+= 1
+        pressChunks += 1
+        session?.sendAudio(chunk, seq: audioSeq)
+    }
+
     func stopListening() {
         guard listening, !live else { return }
-        mic.stop()
+        let notReady = mic.waitingForInput  // read before stop() ends the wait
+        mic.stop()  // sends the last chunk, if any
         listening = false
+        if notReady && pressChunks == 0 {
+            // Released while the microphone was still settling (a headset
+            // switching profiles), before any audio: nothing reached the
+            // brain, so the press ends here.
+            overlay.model.setMicLevel(0)
+            overlay.model.showError("Microphone was not ready")
+            return
+        }
         session?.endAudio()
         overlay.model.set(state: .thinking)
+    }
+
+    /// The microphone stopped by itself while recording (its input kept
+    /// changing, or did not come back). End the press or Live, so nothing
+    /// shows Listening with a dead microphone. A press that sent audio still
+    /// ends it on the brain, so what was heard is used; one that sent none
+    /// ends here (the brain's "No audio" would replace this notice).
+    func microphoneStopped() {
+        if live {
+            setLive(false)
+        } else if listening {
+            listening = false
+            if pressChunks > 0 { session?.endAudio() }
+        }
+        overlay.model.setMicLevel(0)
+        overlay.model.showError("Microphone unavailable")
     }
 
     // MARK: - Companion: microphone, answer, memory

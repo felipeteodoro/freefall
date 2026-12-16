@@ -14,10 +14,11 @@ import re
 import sys
 import time
 from dataclasses import dataclass, field, replace
-from typing import Callable, TextIO, Protocol
+from typing import Callable, Iterable, TextIO, Protocol
 
 from ..act.events import HeldState, OSEvent
 from ..act.executor import ExecResult
+from ..act.keys import MODIFIERS
 from ..act.mapping import Mapping
 from ..clock import ActionTiming, SessionClock
 from .. import draw
@@ -40,7 +41,7 @@ from ..commands import (
 from ..decide import base as dq
 from ..decide.base import Decider
 from ..open_links import SCHEME
-from ..providers.base import Message, Provider
+from ..providers.base import Message, Provider, ReplyCutOff
 from ..redact import error_text
 from ..safety.gate import (
     AX_FOCUS_FAILED,
@@ -59,7 +60,7 @@ from ..tasks import TaskStore
 from ..telemetry import Telemetry
 from ..types import Frame
 from ..platforms import resolve_platform
-from .prompt import build_context, system_prompt
+from .prompt import MESSAGING_HINT, build_context, system_prompt
 from .stream_guard import StreamGuard
 
 DEICTIC = re.compile(r"\b(this|that|these|those|here|there|it)\b", re.I)
@@ -77,6 +78,17 @@ RETURN_KEYCODES = frozenset({0x0D}) if sys.platform == "win32" else frozenset({3
 # The sink saw a stop after its last await before posting the line: the
 # line was never sent (server/dispatch.py WireSink.execute).
 STOPPED_BEFORE_SEND = "stopped_before_send"
+# A computer-use model that wrote its actions as text and called none of its
+# functions (the provider's `actions_as_text`): nothing ran, and that text is
+# not spoken. It is told to act; a second such reply before it acts ends the
+# run with this error.
+TEXT_INSTEAD_OF_ACTING = "the model replied in text instead of acting"
+ACT_THROUGH_FUNCTIONS = (
+    "Your last reply called none of your functions and wrote actions as text; text is never run as an action. "
+    "Check the screenshot for what is already done. If something is left to do, do it by calling your "
+    "computer-use functions (click, type, key presses, scroll, wait). Write text only to ask the user a "
+    "question or, once the task is complete, to give the final answer."
+)
 
 # Roles that keep keyboard focus once clicked or pressed (Return there
 # submits the field's form or does nothing; it presses no button).
@@ -112,6 +124,231 @@ ENTERS = frozenset({"type", "el_type", "open"})
 # RunResult.error of a run that ended before steps it had already run twice
 # started a third time (server/session.py words it for the user).
 REPEATED_STEPS = "skipped a third attempt at the same steps"
+# Replies cut off in a row (ReplyCutOff: at max_tokens, or another early
+# stop) that end the run: the model is told after the first and continues; a
+# second means the limit is too low for this task, or the model keeps
+# stopping.
+MAX_CUT_OFFS = 2
+
+# Chat target check (fork problem 4). Asked to message one person on
+# WhatsApp, the planner clicked another chat in the list by its pixel
+# position, then typed and pressed Return in the same turn: both were planned
+# on the screenshot from before the click. In a message task, a line that
+# types or sends (`types_or_sends`) does not run after a line of the same turn
+# that may have opened another chat (`may_switch_chat`); it and the rest of
+# the turn are held, and the planner checks the chat on the next screenshot.
+# Only typing, pasting or Return into a field known to be a search field
+# still runs: it sends no message (Return there opens a result: a switch).
+#
+# A message task: a chat app named in the task, or an app or page the run
+# opened, or the app the client says it works in; or message words in the
+# task (English and Portuguese; "manda pro Lucas", "avisa o Lucas"). Words
+# that also name other things count only in context: "no Teams", not
+# "football teams"; "pelo zap", not "o vídeo do Zap".
+_IN_APP = r"(?:no|na|pelo|pela|num|via|on|in|using|open|abr[ae]\w*)(?:\s+o)?"
+CHAT_APPS = re.compile(
+    r"whats\s*app|\bwpp\b|\bzap\s*zap\b|\bwa\.me\b|telegram|\bt\.me/|imessage|\bslack\b|discord|messenger"
+    r"|wechat|skype|microsoft\s+teams"
+    rf"|\b(?:{_IN_APP}|um|mand\w*|envi\w*|pr[oa]s?)\s+(?:zap|whats)\b|\b(?:zap|whats)\s+(?:pr[oa]s?|para|do|da)\b"
+    rf"|\b{_IN_APP}\s+(?:teams|signal|messages|mensagens)\b|\b(?:messages|mensagens)\s+app\b|\bapp\s+(?:de\s+)?mensagens\b",
+    re.I,
+)
+# An app name or a page the run opened, or the app the client works in.
+CHAT_APP_NAMES = re.compile(
+    r"whats\s*app|\bwa\.me\b|telegram|\bt\.me/|\bsignal\b|imessage|\bmessages\b|\bmensagens\b|\bslack\b|discord"
+    r"|\bteams\b|messenger|wechat|skype",
+    re.I,
+)
+# Assistants, apps and streams: never the one a message is for ("ask ChatGPT
+# to", "write to stdout", "pede pro Google", "manda pro Spotify"). Claude,
+# Alexa and Gemini are people's names too: `_ASSISTANTS`, not counted only in
+# "ask/remind Claude to ...".
+_NOT_PEOPLE = (
+    r"chatgpt|gpt|siri|google|copilot|chrome|safari|firefox|brave|docker|stdout|stderr|localhost|spotify|youtube"
+)
+_ASSISTANTS = r"claude|alexa|gemini"
+# "manda ... pro Lucas": up to five words between the verb and the person, who
+# is not "mim" nor a printer, server, e-mail, GitHub or the like.
+_PERSON = (
+    r"(?!mim\b|me\b|(?:[oa]s?\s+)?(?:impress\w*|servidor\w*|nuvem|lixeira|pasta|drive|disco|e-?mail|github|gitlab"
+    rf"|site|terminal|computador|pc|mac|celular|{_NOT_PEOPLE})\b)"
+)
+_TO = rf"(?:pr[oa]s?|para|ao|aos|à)\s+{_PERSON}"
+# After pede, chama, convida, deseja, lembra, "pra casa", "pro almoço", "pra
+# amanhã" name no one, and neither does "pra/para" + a lowercase infinitive
+# not followed by another ("pede pra abrir o Chrome"). After pro, ao or à a
+# word is a person ("pede pro edgar trazer"), and so is "pra ester comprar".
+_INF = r"(?-i:[a-zà-ú]\w*(?:ar|er|ir))\b"
+_NOT_SOMEONE = r"(?!(?:casa|almo[cç]o|jantar|janta|amanh[aã]|hoje|depois)\b)"
+_TO_SOMEONE = (
+    rf"(?:(?:pros?|ao|aos|à)\s+{_PERSON}{_NOT_SOMEONE}"
+    rf"|(?:pras?|para)\s+{_PERSON}{_NOT_SOMEONE}(?!{_INF}(?!\s+{_INF})))"
+)
+# "deseja aplicar as mudanças": the verb with an infinitive and its object.
+_VERB_PHRASE = rf"(?!{_INF}\s+(?:[oa]s?|um|uma|uns|umas)\b)"
+_GAP = r"(?:\S+\s+){0,5}?"
+_START = r"(?:^|[,.;:!?]\s*|\b(?:and|e|please|pls)\s+|\b(?:can|could|would|will)\s+you\s+(?:please\s+)?)"
+# Someone's name: a word, not a host ("ping google.com"), a number, "me",
+# "the" ("tell the time") or an app ("ask Siri").
+_NAME = (
+    r"(?!(?:me|us|you|it|him|her|them|the|a|an|this|that|what|how|why|when|where|which|whether|if|time"
+    rf"|{_NOT_PEOPLE})\b)[^\W\d_][\w'-]*(?=\s|$|[,.;:!?](?:\s|$))"
+)
+# "the team", "the boss", "the landlord": people too.
+_GROUP = (
+    r"the\s+(?:team|group|family|channel|chat|class|crew|squad|guys|kids|boss|manager|landlord|landlady|plumber"
+    r"|client|customer|doctor|teacher|neighbou?rs?|parents|mom|mum|dad|staff|office|lads|girls|boys)\b"
+)
+_WHO = rf"(?:{_GROUP}|{_NAME})"
+MESSAGE_WORDS = re.compile(
+    r"\b(?<!error\s)(?<!commit\s)(?<!warning\s)(?<!log\s)messag\w*\b"
+    r"(?!\s+(?:in|from|of|on)\s+(?:the\s+)?(?:\w+\s+)?(?:logs?|console|terminal|output)\b)"
+    r"|\b(?:msgs?|dms?|repl(?:y|ies)|respond\w*|recados?|conversas?)\b|\bmensage(?:m|ns)\b(?!\s+de\s+erro)"
+    r"|\b(?:mand\w*|envi\w*|escrev\w*|diz(?:er|e)?|diga|fal(?:a|e|ar)|pergunt\w*|cont(?:e|ar))"
+    rf"\s+{_GAP}{_TO}"
+    rf"|\b(?:ped|cham|convid|desej|lembr)\w*\s+{_VERB_PHRASE}{_GAP}{_TO_SOMEONE}"
+    r"|\b(?:cham|convid)(?:a|e|ar)\s+[oa]s?\s+(?!(?:uber|t[aá]xi|elevador|carro|motorista|fun[cç][aã]o|m[eé]todo"
+    r"|rotina|api|script|endpoint|comando|servi[cç]o|classe|query|callback|janela|aba|p[aá]gina|tela)\b)"
+    r"[^\W\d_][\w'-]*\s+(?:pr[oa]|para)\b"
+    rf"|\bconta\s+{_GAP}(?:pr[oa]s?|ao|à)\s+{_PERSON}"
+    rf"|\bfal(?:a|e|ar)\s+com\s+(?!mim\b)|\bavis(?:a|e|ar|em)\s+(?:(?:[oa]s?|pr[oa]s?|para|ao|à)\s+{_PERSON}|el[ea]s?\b)"
+    r"|\blembr(?:a|e|ar)\s+[oa]s?\s+(?!(?:senha|data|hora|nome|n[uú]mero|endere[cç]o|c[oó]digo)\b)[^\W\d_][\w'-]*\s+"
+    r"(?:d[eoa]s?|que|sobre)\b"
+    rf"|\bagradec\w*\s+(?:[oa]s?|ao|à|pr[oa]s?|para)\s+{_PERSON}"
+    rf"|\btext(?:a|ar|e)\s+(?:(?:[oa]s?|pr[oa]s?|para)\s+)?{_PERSON}[^\W\d_]"
+    rf"|{_START}(?:text|tell|ping|dm|message|notify)\s+{_WHO}"
+    rf"|{_START}send\s+{_WHO}\s+(?:a|an|the|my|this|that|some|our)\b"
+    rf"|{_START}let\s+(?:the\s+[^\W\d_][\w'-]*\s+|(?:{_WHO}\s+){{1,3}}?)know\b"
+    rf"|{_START}(?:ask|remind)\s+(?!(?:{_ASSISTANTS})\s+to\b)(?:{_WHO}\s+){{1,3}}?"
+    r"(?:if|whether|to|about|that|of|what|how|when|where|why)\b"
+    rf"|{_START}write\s+(?:a\s+(?:message|note)\s+)?to\s+{_WHO}"
+    rf"|{_START}drop\s+(?:{_WHO}\s+){{1,3}}?an?\s+(?:line|note|message|text)\b",
+    re.I,
+)
+# A search field by its name: a search word standing alone at the start,
+# then nothing, punctuation, "or" or a word like chats or input ("Search",
+# "Search or start a new chat", "Pesquisar ou começar...", "search-input",
+# "searchField"); never "Busca Pé", "Pesquisa de Campo", "Procurar
+# destinatário" or "Searching for Lucas". And no name speaks of a message:
+# Slack and Discord name a message box after its channel or person
+# ("Message #research"). Only a field's own names count (`OWN_NAMES`).
+SEARCH_NAME = re.compile(
+    r"^\s*(?i:search|pesquisar|buscar|procurar|busca|pesquisa)"
+    r"(?:\s*$|\s*[.…:(⌘,|]|[-_]|[A-Z][a-z]|\s+(?i:or|ou|in|em|no|na|nos|nas|chats?|conversas?|conversations?"
+    r"|contacts?|contatos?|people|pessoas|input|box|field|bar|campo|caixa)\b)"
+)
+MESSAGE_NAME = re.compile(r"messag|mensag|mensaje|type\s+a|digit|escrev|write", re.I)
+OWN_NAMES = ("title", "label", "placeholder", "id")
+# Only one-line fields can be search fields: a message box is a text area.
+ONE_LINE_ROLES = frozenset({"AXTextField", "AXComboBox", "combobox"})
+# Keys that only edit text or change nothing on screen, with or without
+# modifiers (option+left, cmd+delete).
+QUIET_KEYS = frozenset(
+    {"delete", "forwarddelete", "left", "right", "space", "capslock", "volumeup", "volumedown", "mute"}
+)
+# Shortcuts that edit (select all, copy, cut, paste, undo, bold) or only put
+# the keyboard in a text field (a new tab's address bar, find, a new chat's
+# or a switcher's search): typing after them opens no chat. Cmd with one of
+# these letters (or cmd+shift+z, redo), or control+a, c, x, v or z (editing
+# on a PC). Shift or option alone with a character types it.
+QUIET_CMD = frozenset("acxzvbiutlfnk")
+QUIET_CONTROL = frozenset("acxvz")
+TYPING_CHORDS = (frozenset(), frozenset({"shift"}), frozenset({"option"}), frozenset({"shift", "option"}))
+
+
+def is_messaging(task: str, apps: Iterable[str] = ()) -> bool:
+    """Is this a message to someone? A chat app or message words in `task`,
+    or a chat app or chat web page among `apps` (what the run opened, the app
+    it works in)."""
+    return bool(
+        MESSAGE_WORDS.search(task) or CHAT_APPS.search(task) or any(a and CHAT_APP_NAMES.search(a) for a in apps)
+    )
+
+
+def _chord(keys: set[str]) -> frozenset[str]:
+    """The modifiers among `keys`, the right-hand ones as the left."""
+    return frozenset(k.removeprefix("right") for k in keys & MODIFIERS)
+
+
+def _types_char(key: str, chord: frozenset[str]) -> bool:
+    """A character or space, alone or with shift or option: it types."""
+    return (len(key) == 1 or key == "space") and chord in TYPING_CHORDS
+
+
+def may_switch_chat(cmd: Command) -> bool:
+    """A line after which another chat may be open: a click or press on
+    anything (a chat in the list, a contact, a search result), an `open`,
+    typing a line break (Return in a search field opens a result), and any
+    key or shortcut pressed or held but those that only edit or type text
+    (`QUIET_KEYS`, `QUIET_CMD`, `QUIET_CONTROL`, `TYPING_CHORDS`): Return,
+    Tab, arrows, Home, cmd+1, cmd+], cmd+shift+t and the like move through a
+    list or between chats."""
+    v, a = cmd.verb, cmd.args
+    if v in ("click", "double", "drag", "el_press", "el_focus", "open"):
+        return True
+    if v in ("type", "el_type"):
+        return has_line_break(a["text"])
+    if v == "hold":
+        key = a.get("key", "")
+        return key == "mouse" or not (key in MODIFIERS or key in QUIET_KEYS or len(key) == 1)
+    if v != "press":
+        return False
+    keys = set(a["keys"])
+    chord = _chord(keys)
+    for k in keys - MODIFIERS:
+        if k in QUIET_KEYS or _types_char(k, chord):
+            continue
+        if len(k) == 1 and (
+            (chord == {"cmd"} and k in QUIET_CMD)
+            or (chord == {"cmd", "shift"} and k == "z")
+            or (chord == {"control"} and k in QUIET_CONTROL)
+        ):
+            continue
+        return True
+    return False
+
+
+def types_or_sends(cmd: Command) -> bool:
+    """A line that puts text where the keyboard is, or sends it: typing,
+    pasting, a character or space pressed or held (alone, or with shift or
+    option), Return (in a chat's message box Return sends)."""
+    v, a = cmd.verb, cmd.args
+    if v in ("type", "el_type"):
+        return True
+    if v == "press":
+        keys = set(a["keys"])
+        base, chord = keys - MODIFIERS, _chord(keys)
+        if "return" in keys or ("v" in base and chord & {"cmd", "control"}):
+            return True
+        return len(base) == 1 and _types_char(next(iter(base)), chord)
+    if v == "hold":
+        key = a.get("key", "")
+        return key == "return" or _types_char(key, frozenset())
+    return False
+
+
+def is_search_field(role: str | None, names: Iterable[str]) -> bool:
+    """A search field: its role says so (AXSearchField), or a one-line text
+    field whose name starts with a search word while none of its names
+    speaks of a message (`SEARCH_NAME`, `MESSAGE_NAME`). A text area never
+    is: chat apps' message boxes are text areas named after the chat."""
+    if role == "AXSearchField":
+        return True
+    names = [n for n in names if isinstance(n, str)]
+    return (
+        role in ONE_LINE_ROLES
+        and any(SEARCH_NAME.match(n) for n in names)
+        and not any(MESSAGE_NAME.search(n) for n in names)
+    )
+
+
+def field_kind(el: dict) -> str | None:
+    """The kind of text field `el` is: search (`is_search_field` on its own
+    names, as the server's sink reads them: no tooltip, no ancestor), text
+    (any other: a message box), or None."""
+    if el.get("role") not in TEXT_ROLES:
+        return None
+    return "search" if is_search_field(el.get("role"), (el.get(k) for k in OWN_NAMES)) else "text"
 
 
 def rechecks(cmd: Command, el: dict) -> bool:
@@ -369,6 +606,8 @@ class Brain:
         self._hold: asyncio.Event | None = None  # set = the next turn's commands may run
         self._turn_mutated = False
         self._model_failed = False  # the last turn ended because the model call failed
+        self._cut_off = ""  # why the last turn's reply stopped early (ReplyCutOff.reason), "" = it did not
+        self._cut_offs = 0  # turns in a row whose reply was cut off
         self.last_point = None  # PointResult of the last `point` line
         self._inspected = False  # guide: this turn asked to inspect, so another turn follows
         self._showed = False  # guide: this turn had a line that was not refused
@@ -381,6 +620,10 @@ class Brain:
         self._stroke_capped = False
         self._opened: str | None = None  # name of the last `open "..."` that ran
         self.said: list[str] = []  # say lines, in order (guide answers, follow-up context)
+        # Text of the type and el_type lines this brain planned or was handed,
+        # run or not: a task that does not finish keeps it out of the
+        # session's history (server/session.py without_typed).
+        self.typed: set[str] = set()
         # Verbs this turn ran (refused and denied lines included): a turn of
         # only say (and note/task) lines is a question to the user.
         self._turn_verbs: set[str] = set()
@@ -404,6 +647,22 @@ class Brain:
         self._entering: set[str] = set()
         self._warned_steps: list[list[str]] = []
         self._restarted: str | None = None
+        # Told to act through its functions (TEXT_INSTEAD_OF_ACTING); cleared by a turn that acts.
+        self._text_nudged = False
+        # Chat target check (`_holds_for_chat`), on in planner runs that act
+        # (`_run`). Not in dry-run and guide mode, and not for direct command
+        # batches (`raw`: MCP act, Live act, Insert), whose lines are not
+        # planned in turns: nothing there waits for a newer screenshot. The
+        # line of this turn after which another chat may be open, the line
+        # held because it would type or send after it, whether keyboard focus
+        # is in a search field (a line of this turn put it there), what the
+        # run opened, and the app this turn works in.
+        self._chat_check = False
+        self._chat_switch: Command | None = None
+        self._chat_held: str | None = None
+        self._search_focus = False
+        self._opens: list[str] = []
+        self._turn_app: str | None = None
 
     # ------------------------------------------------------------------ utils
     def _log(self, type_: str, **fields) -> None:
@@ -523,8 +782,15 @@ class Brain:
         but never for the move back and release that let go of the mouse.
         Every mode: True for a line that starts steps the planner was told not
         to run again (`_restarts_warned_steps`) and the rest of its turn; the
-        run then ends (`_after_repeat`). Pure: callers ask twice per line."""
+        run then ends (`_after_repeat`). A message task: True for a line that
+        would type or send after a line of the same turn that may have opened
+        another chat (`_holds_for_chat`), and for the rest of its turn except
+        releases. Pure: callers ask twice per line."""
         if not self._releasing and (self._restarted is not None or self._restarts_warned_steps(cmd)):
+            return True
+        if not self._releasing and (
+            (self._chat_held is not None and cmd.verb != "release") or self._holds_for_chat(cmd)
+        ):
             return True
         if (
             self.cfg.background
@@ -533,6 +799,10 @@ class Brain:
         ):
             return True
         return self.cfg.guide and cmd.verb not in GUIDE_VERBS
+
+    def _note_typed(self, cmd: Command) -> None:
+        if cmd.verb in ("type", "el_type"):
+            self.typed.add(cmd.args["text"])
 
     def _not_run(self, cmd: Command) -> None:
         """A line that did not run (refused, skipped, denied or failed) was
@@ -557,6 +827,33 @@ class Brain:
             if cmd.verb in MUTATING:
                 self._repeat_blocked.append("type [redacted]" if cmd.verb in ("type", "el_type") else cmd.as_written)
             self.confirmed.append(f"{cmd.as_written} (skipped: the same steps already ran twice)")
+            self._finish_timing(timing)
+            return
+        if self._chat_held is not None or self._holds_for_chat(cmd):
+            # Typing or sending planned before a click that may have opened
+            # another chat: neither this line nor the rest of its turn runs.
+            # The next turn's screenshot shows which chat is open.
+            timing.extra["chat_held"] = True
+            if self._chat_held is not None:
+                self.confirmed.append(f"{cmd.as_written} (skipped: an earlier line was held)")
+                self._finish_timing(timing)
+                return
+            self._chat_held = cmd.as_written
+            switch = self._chat_switch
+            after = switch.as_written if switch is not None else "a click"
+            under = self._under(switch) if switch is not None else ""
+            on = f" (on {under})" if under else ""
+            self.confirmed.append(f"{cmd.as_written} (held: {after} ran first in this turn; its chat was not checked)")
+            self.feedback.append(
+                f"{cmd.as_written} and the rest of that turn did not run: {after}{on} ran first in the same turn "
+                "and may have opened another chat, which you had not seen. Read the name in the header of the chat "
+                'open in this screenshot. If it is the person or group the user named, write note "chat: <that '
+                'name>", then type and send without clicking anything first: a click there holds the typing after '
+                "it again. If another chat is open, open the right one and end the turn; never type in someone else's "
+                "chat."
+            )
+            self.print(f"  HELD {cmd.raw}: it would type or send after {after} in the same turn")
+            self._log("chat_held", verb=cmd.verb, after=switch.verb if switch is not None else "")
             self._finish_timing(timing)
             return
         if not self.cfg.guide:
@@ -707,6 +1004,76 @@ class Brain:
             return ""
         el = self._hit(cmd.args["x"], cmd.args["y"])
         return element_describe(el) if el else ""
+
+    # ------------------------------------------------------------ chat target
+    def _messaging(self) -> bool:
+        """Is this run a message to someone (`is_messaging`): its task, what
+        it opened, or the app this turn works in."""
+        return is_messaging(getattr(self, "task", "") or "", [*self._opens, self._turn_app or ""])
+
+    def _holds_for_chat(self, cmd: Command) -> bool:
+        """True for a line that would type or send in a message task after a
+        line of this same turn that may have opened another chat: it was
+        planned on the screenshot from before that line, so nothing has
+        checked which chat it would land in. Not for a line that only types
+        into a search field, or opens a result from it (`_into_search`):
+        that sends no message. Pure."""
+        return (
+            self._chat_check
+            and self._chat_switch is not None
+            and types_or_sends(cmd)
+            and self._messaging()
+            and not self._into_search(cmd)
+        )
+
+    def _into_search(self, cmd: Command) -> bool:
+        """`type #N` into a search field, or typing, pasting or Return while
+        a line of this turn put keyboard focus in one (`_search_focus`).
+        Return or a typed line break opens a result there: a chat switch."""
+        if cmd.verb == "el_type":
+            el = cmd.args.get("element")
+            return isinstance(el, dict) and field_kind(el) == "search"
+        if not self._search_focus:
+            return False
+        if cmd.verb == "type":
+            return True
+        keys = set(cmd.args["keys"]) if cmd.verb == "press" else set()
+        return keys == {"return"} or keys in ({"cmd", "v"}, {"control", "v"})
+
+    def _focused_field(self, cmd: Command, res: ExecResult) -> str | None:
+        """The kind of text field (`field_kind`) the line put keyboard focus
+        in, which opens no chat: `press #N`, `focus #N` or `type #N` on one,
+        or a click on one, as this turn's element table or the client's
+        result (`via` ax-focus on a text role) says. None for anything else."""
+        if cmd.verb in ("el_press", "el_focus", "el_type"):
+            el = cmd.args.get("element")
+            return field_kind(el) if isinstance(el, dict) else None
+        if cmd.verb != "click" or "x" not in cmd.args:
+            return None
+        el = self._hit(cmd.args["x"], cmd.args["y"])
+        if el is not None:
+            return field_kind(el)
+        obs = res.observed
+        if obs.get("via") != "ax-focus" or obs.get("role") not in TEXT_ROLES:
+            return None
+        # The sink sets `search` by is_search_field; never on a text area.
+        one_line = obs.get("role") in ONE_LINE_ROLES
+        return "search" if obs.get("role") == "AXSearchField" or (obs.get("search") and one_line) else "text"
+
+    def _note_chat_switch(self, cmd: Command, res: ExecResult) -> None:
+        """After a line ran: remember it when another chat may be open now
+        (`may_switch_chat`), unless it only put keyboard focus in a text
+        field; and whether focus is in a search field now. A click on a spot
+        clicked before counts every time: the list may have moved, and the
+        first click there may be the one that opened the wrong chat."""
+        kind = self._focused_field(cmd, res)
+        if kind is not None:
+            self._search_focus = kind == "search"
+            if not (cmd.verb == "el_type" and may_switch_chat(cmd)):
+                return
+        if may_switch_chat(cmd):
+            self._chat_switch = cmd
+            self._search_focus = False
 
     def client_focus(self) -> dict | None:
         """The element with keyboard focus as the client last reported it
@@ -1036,6 +1403,7 @@ class Brain:
     ) -> None:
         """Gate and run one line. `plan` is the `_plan(cmd)` the caller made
         for `assessment`; a fast line checked again gets the same keywords."""
+        self._note_typed(cmd)
         if self._stopping():
             self._not_run(cmd)
             self.confirmed.append(f"{cmd.as_written} (skipped: interrupted)")
@@ -1219,6 +1587,9 @@ class Brain:
         if cmd.verb == "open" and res.error is None:
             # A URL names a resource, not the browser or mail app that handles it.
             self._opened = None if SCHEME.match(cmd.args["text"].strip()) else cmd.args["text"]
+            self._opens = (self._opens + [cmd.args["text"]])[-8:]
+        if res.error is None:
+            self._note_chat_switch(cmd, res)
         if res.error:
             timing.extra["error"] = res.error
             self._not_run(cmd)
@@ -1420,6 +1791,10 @@ class Brain:
             )
         cursor_px = self._cursor_px(frame)
         a = self.tasks.get(self.note_task_id) if self.note_task_id is not None else self.tasks.active()
+        self._turn_app = self.notes_app()  # asked once per turn: notes and the chat check read it
+        hints = self.hints
+        if self._chat_check and self._messaging():
+            hints = hints + [MESSAGING_HINT]
         parts = dict(
             task=self.task,
             frame=frame,
@@ -1432,18 +1807,18 @@ class Brain:
             notes=self.tasks.notes(a.id) if a and a.status != "done" else [],  # notes(None) includes every task
             transcript=self.transcript,
             cursor_px=cursor_px,
-            hints=self.hints,
+            hints=hints,
             dry_run=self.cfg.dry_run,
             space=self.space,
             elements=table.lines(self.space) if table else None,
             elements_truncated=bool(table and table.truncated),
             guide=self.cfg.guide,
-            app_notes=self.app_notes.for_app(self.notes_app()) if self.app_notes else None,
+            app_notes=self.app_notes.for_app(self._turn_app) if self.app_notes else None,
         )
         context = build_context(**parts)
         # Private hints (the user's memory) and per-app notes reach the model but never the run log.
         logged = build_context(
-            **{**parts, "hints": [h for h in self.hints if h not in self.private_hints], "app_notes": None}
+            **{**parts, "hints": [h for h in hints if h not in self.private_hints], "app_notes": None}
         )
         self.feedback = []
         images = list(frames) + self.extra_images
@@ -1459,6 +1834,11 @@ class Brain:
             draw=self.cfg.draw,
             draw_visible=self.cfg.draw_visible,
         )
+        note = getattr(self.provider, "planner_note", None)
+        if isinstance(note, str) and note and not self.cfg.guide:
+            # A computer-use model acts through its functions, not command
+            # lines (providers/gemini_computer_use.py). Guide never acts.
+            prompt = f"{prompt}\n\n{note}"
         messages = [Message("system", prompt), Message("user", context)]
         self.print(
             f"turn {turn}: frame #{frame.seq} age {1000 * (request_t - obs_t):.0f} ms, "
@@ -1509,11 +1889,47 @@ class Brain:
         text_parts: list[str] = []
 
         done_queued = False
+        # A provider that sets `actions_as_text` (Gemini computer use) turns
+        # the text it gets into say lines, and only knows at the end of the
+        # reply whether that text wrote actions out instead of making them.
+        # Its say lines wait until the reply calls a function or ends, so the
+        # text of such a reply is never spoken. Guide answers in text: none wait.
+        hold_says = isinstance(getattr(self.provider, "actions_as_text", None), bool) and not self.cfg.guide
+        held: list[tuple[Command, float, float | None]] = []
+
+        def enqueue(p: Command, now: float, ls: float | None, headers_t: float | None) -> None:
+            nonlocal n_cmds, done_queued
+            n_cmds += 1
+            t = ActionTiming(
+                turn=turn,
+                index=n_cmds,
+                command=p.raw,
+                frame_t=obs_t,
+                request_t=request_t,
+                headers_t=headers_t,
+                line_start_t=ls if ls is not None else now,
+                line_done_t=now,
+            )
+            self.print(f"cmd {turn}.{n_cmds}  {p.raw}")
+            context = f"Task: {self.task}\nRecent: {'; '.join(self.confirmed[-4:])}"
+            plan = self._plan(p)
+            assessment = asyncio.create_task(self.gate.assess(p, frame, context, **plan))
+            assessments.append(assessment)
+            queue.put_nowait((p, t, assessment, plan))
+            if p.verb == "done":
+                done_queued = True
+
+        def headers() -> float | None:
+            pt = getattr(self.provider, "timing", None)
+            return _mono_to_session(self.clock, getattr(pt, "headers_at", None))
+
+        def release_held() -> None:
+            while held:
+                enqueue(*held.pop(0), headers())
 
         def handle(parsed: list, now: float, ls: float | None) -> None:
-            nonlocal n_cmds, done_queued
-            pt = getattr(self.provider, "timing", None)
-            headers_t = _mono_to_session(self.clock, getattr(pt, "headers_at", None))
+            nonlocal hold_says
+            headers_t = headers()
             for p in parsed:
                 if done_queued:
                     # `done` ends the turn: lines the model wrote after it never run.
@@ -1525,64 +1941,99 @@ class Brain:
                     self.feedback.append(f"rejected {p.raw!r}: {p.reason}")
                     self._log("rejected", raw=p.raw, reason=p.reason)
                     continue
-                n_cmds += 1
-                t = ActionTiming(
-                    turn=turn,
-                    index=n_cmds,
-                    command=p.raw,
-                    frame_t=obs_t,
-                    request_t=request_t,
-                    headers_t=headers_t,
-                    line_start_t=ls if ls is not None else now,
-                    line_done_t=now,
-                )
-                self.print(f"cmd {turn}.{n_cmds}  {p.raw}")
-                context = f"Task: {self.task}\nRecent: {'; '.join(self.confirmed[-4:])}"
-                plan = self._plan(p)
-                assessment = asyncio.create_task(self.gate.assess(p, frame, context, **plan))
-                assessments.append(assessment)
-                queue.put_nowait((p, t, assessment, plan))
-                if p.verb == "done":
-                    done_queued = True
+                self._note_typed(p)  # also when a stop skips it before dispatch
+                if hold_says:
+                    if p.verb == "say":
+                        held.append((p, now, ls))
+                        continue
+                    hold_says = False  # the reply acts: its text was narration
+                    release_held()
+                enqueue(p, now, ls, headers_t)
 
         guard = StreamGuard()
+        cut_off = False
         try:
-            async for raw_chunk in stream:
-                now = self.clock.now()
-                if self.killswitch.stopped or self.interrupted.is_set():
-                    stopped = True
-                    break
-                # Each part of the reply once, in order: a repeated or
-                # reordered chunk, or a retried reply, never runs a line twice.
-                chunk = guard.feed(raw_chunk)
-                if guard.diverged is not None:
-                    self.print(f"reply not trusted: {guard.diverged}; stopping this turn")
-                    self._log("stream_diverged", turn=turn, why=guard.diverged)
-                    self.feedback.append(
-                        "Your reply started over with different lines after some had already run. "
-                        "Look at the new screenshot and plan from there."
+            try:
+                async for raw_chunk in stream:
+                    now = self.clock.now()
+                    if self.killswitch.stopped or self.interrupted.is_set():
+                        stopped = True
+                        break
+                    # Each part of the reply once, in order: a repeated or
+                    # reordered chunk, or a retried reply, never runs a line twice.
+                    chunk = guard.feed(raw_chunk)
+                    if guard.diverged is not None:
+                        self.print(f"reply not trusted: {guard.diverged}; stopping this turn")
+                        self._log("stream_diverged", turn=turn, why=guard.diverged)
+                        self.feedback.append(
+                            "Your reply started over with different lines after some had already run. "
+                            "Look at the new screenshot and plan from there."
+                        )
+                        stopped = True
+                        break
+                    if not chunk:
+                        continue
+                    text_parts.append(chunk)
+                    if line_start is None and chunk.strip():
+                        line_start = now
+                    if "\n" in chunk:
+                        parsed = parser.feed(chunk)
+                        handle(parsed, now, line_start)
+                        line_start = now if parser.buffer.strip() else None
+                    else:
+                        parser.feed(chunk)
+                else:
+                    if guard.missing:
+                        # A gap that was never filled: the lines after it never run.
+                        self.print(f"reply incomplete: {guard.missing} chunk(s) arrived after a gap that never filled")
+                        self._log("stream_gap", turn=turn, waiting=guard.missing)
+                        self.feedback.append("Part of your reply was lost in transit; the lines after it did not run.")
+                    else:
+                        handle(parser.flush(), self.clock.now(), line_start)
+                    if held and self._wrote_actions_as_text():
+                        # Text that wrote actions out (it may hold what the model
+                        # meant to type): not spoken. The run log keeps the reply.
+                        self.print(f"not spoken: {len(held)} line(s) the model wrote as text instead of acting")
+                        held.clear()
+            except ReplyCutOff as exc:
+                # The reply stopped before it ended (max_tokens, or another
+                # early stop). The lines it finished have run or are queued;
+                # its unfinished last line (`click 34` of `click 345 120`)
+                # never runs, and the model continues next turn. _run ends
+                # the task after MAX_CUT_OFFS in a row.
+                cut_off = True
+                self._cut_off = exc.reason or "unknown"
+                dropped = bool(parser.buffer.strip())
+                parser.buffer = ""
+                why = (
+                    f"cut off at the token limit ({self.cfg.max_tokens})"
+                    if self._cut_off == "max_tokens"
+                    else f"stopped before it ended ({self._cut_off})"
+                )
+                self.print(f"reply {why}" + ("; its unfinished last line did not run" if dropped else ""))
+                self._log(
+                    "reply_cut_off",
+                    turn=turn,
+                    reason=self._cut_off,
+                    max_tokens=self.cfg.max_tokens,
+                    dropped_line=dropped,
+                )
+                self.feedback.append(
+                    (
+                        "Your last reply was cut off at the output token limit"
+                        if self._cut_off == "max_tokens"
+                        else f"Your last reply stopped before it ended ({self._cut_off})"
                     )
-                    stopped = True
-                    break
-                if not chunk:
-                    continue
-                text_parts.append(chunk)
-                if line_start is None and chunk.strip():
-                    line_start = now
-                if "\n" in chunk:
-                    parsed = parser.feed(chunk)
-                    handle(parsed, now, line_start)
-                    line_start = now if parser.buffer.strip() else None
-                else:
-                    parser.feed(chunk)
-            else:
-                if guard.missing:
-                    # A gap that was never filled: the lines after it never run.
-                    self.print(f"reply incomplete: {guard.missing} chunk(s) arrived after a gap that never filled")
-                    self._log("stream_gap", turn=turn, waiting=guard.missing)
-                    self.feedback.append("Part of your reply was lost in transit; the lines after it did not run.")
-                else:
-                    handle(parser.flush(), self.clock.now(), line_start)
+                    + ("; its unfinished last line did not run" if dropped else "")
+                    + ". Confirmed commands shows what ran. Continue from the new screenshot with a short reply: "
+                    "command lines only, no prose."
+                )
+            # Otherwise held lines go the way of the lines queued before them:
+            # a reply that broke off (cut off, or started over differently)
+            # still speaks them, and a stop or an interruption skips them with
+            # the rest (_dispatch). A provider error cancels the dispatcher,
+            # and every queued line with it, so nothing is held back for that.
+            release_held()
             queue.put_nowait(None)
             await disp_task
         except (asyncio.CancelledError, Exception) as exc:
@@ -1626,7 +2077,9 @@ class Brain:
             reordered_chunks=guard.reordered,
             restarts=guard.restarts,
         )
-        if n_cmds == 0:
+        # A cut-off reply was already told to keep to command lines; a reply
+        # that wrote its actions as text is told to call its functions (_run).
+        if n_cmds == 0 and not cut_off and not self._wrote_actions_as_text():
             self.feedback.append("Your last reply had no valid command lines. Reply with commands only.")
             if parser.prose:
                 self.print(f"model prose (ignored): {parser.prose[-1][:160]!r}")
@@ -1634,6 +2087,11 @@ class Brain:
         # fill in clocks, and the loop waits for the screen to react itself.
         # The dispatcher may have stopped after the provider's last chunk.
         return n_cmds, stopped or self.killswitch.stopped
+
+    def _wrote_actions_as_text(self) -> bool:
+        """The provider's last reply called no function and wrote its actions
+        out as text (Gemini computer use sets `actions_as_text`)."""
+        return getattr(self.provider, "actions_as_text", False) is True
 
     def _asked(self) -> bool:
         """This turn said something and did nothing else: no action, no wait,
@@ -1973,6 +2431,8 @@ class Brain:
 
     async def _run(self, task: str) -> RunResult:
         self.task = task
+        # Dry-run sends nothing and its screenshot never changes: no chat to check.
+        self._chat_check = not self.cfg.dry_run and not self.cfg.guide
         start = self.clock.now()
         if self.tasks.active() is None:
             if self.note_task_id is None:
@@ -1987,6 +2447,7 @@ class Brain:
         await self.ground_target(utterance, self.ring.newest() or first)
         result = RunResult("max_turns")
         turn = 0
+        self._cut_offs = 0
         while turn < self.cfg.max_turns:
             if self.killswitch.stopped:
                 result.status = "stopped"
@@ -2010,7 +2471,9 @@ class Brain:
             if (
                 self._turn_mutated
                 and not self._refused_turn  # let the planner act on the refusal before judging completion
+                and self._chat_held is None  # nor on a message it was stopped from typing or sending
                 and not self._stroke_capped  # a drawing cut at the stroke limit is not finished
+                and not self._cut_off  # nor a reply that stopped before its last line
                 and self.cfg.early_done_threshold is not None
                 and self.decider is not None
                 and not self.cfg.dry_run
@@ -2026,8 +2489,13 @@ class Brain:
             self._turn_verbs = set()
             self._turn_actions, self._repeat_blocked = [], []
             self._restarted = None
+            # This turn's screenshot is taken after the last turn's lines ran
+            # and the screen reacted (`_settle`): it shows the chat they left
+            # open.
+            self._chat_switch = self._chat_held = None
+            self._search_focus = False
             changes0 = getattr(self.ring, "changes", None)
-            self._model_failed = False
+            self._model_failed, self._cut_off = False, ""
             turn_task = asyncio.create_task(self._turn(turn))
             if early is not None:
                 try:
@@ -2036,10 +2504,15 @@ class Brain:
                     turn_task.cancel()
                     await asyncio.gather(turn_task, return_exceptions=True)
                     raise
-                if p is not None and p >= self.cfg.early_done_threshold:
+                complete = p is not None and p >= self.cfg.early_done_threshold
+                if complete or self.killswitch.stopped or self.interrupted.is_set():
                     turn_task.cancel()
                     await asyncio.gather(turn_task, return_exceptions=True)
                     self._hold = None
+                    # A stop or takeover can also arrive while the stream closes.
+                    if self.killswitch.stopped or self.interrupted.is_set():
+                        turn -= 1  # let a fresh plan use the abandoned turn
+                        continue
                     self._log("early_done", turn=turn, p=p)
                     result.status, result.verified_p = "done", p
                     result.summary = f"verified complete by step_done (p={p:.2f}) without another planner turn"
@@ -2058,7 +2531,28 @@ class Brain:
             if self.killswitch.stopped:  # also when a line stopped it after the stream ended
                 result.status, result.summary = "stopped", self.killswitch.reason or "stopped"
                 break
-            if self.cfg.guide and self._showed and (self._done_summary is not None or not self._inspected):
+            # A reply cut off at max_tokens is unfinished: the model gets
+            # another turn to continue, so it neither answered (guide) nor
+            # asked. Lines after a `done` never run, so after one it is done.
+            cut_off = bool(self._cut_off) and self._done_summary is None
+            self._cut_offs = self._cut_offs + 1 if cut_off else 0
+            if self._cut_offs >= MAX_CUT_OFFS:
+                result.status = "error"
+                result.error = (
+                    f"{MAX_CUT_OFFS} replies in a row were cut off at the token limit "
+                    f"(max_tokens {self.cfg.max_tokens}); raise max_tokens"
+                    if self._cut_off == "max_tokens"
+                    else f"{MAX_CUT_OFFS} replies in a row stopped before they ended ({self._cut_off})"
+                )
+                result.failed_model = str(getattr(self.provider, "name", "") or "the model")[:80]
+                self._log("cut_off_again", turn=turn, reason=self._cut_off, max_tokens=self.cfg.max_tokens)
+                break
+            if (
+                not cut_off
+                and self.cfg.guide
+                and self._showed
+                and (self._done_summary is not None or not self._inspected)
+            ):
                 # Answered (or nothing more to look at): the user acts next.
                 # Nothing changed on screen, so there is nothing to verify.
                 # A turn whose lines were all refused gets another turn, with
@@ -2066,7 +2560,32 @@ class Brain:
                 result.status = "done"
                 result.summary = self._done_summary or " ".join(self.said[-2:]) or "answered"
                 break
-            if self._done_summary is None and self._asked():
+            talked_only = self._turn_verbs <= {"say", "note", "task"}
+            if not talked_only:
+                self._text_nudged = False  # it acted: a later text reply gets its own nudge
+            if (
+                not cut_off
+                and self._done_summary is None
+                and talked_only
+                and not self.cfg.guide
+                and self._wrote_actions_as_text()
+            ):
+                # The model wrote its actions as text (command lines, "I will
+                # click ...") and called none of its functions: nothing ran,
+                # so this is neither a question to the user nor done. Its
+                # text was not spoken (_turn).
+                self._log("actions_as_text", turn=turn, nudged=self._text_nudged)
+                if self._text_nudged or turn >= self.cfg.max_turns:
+                    self.print(f"stopping: {TEXT_INSTEAD_OF_ACTING}")
+                    result.status, result.error = "error", TEXT_INSTEAD_OF_ACTING
+                    # Never the text it wrote: that can hold what it meant to type.
+                    result.summary = "stopped: the model wrote its actions as text"
+                    break
+                self._text_nudged = True
+                self.print("the model wrote actions as text: telling it to act through its functions")
+                self.feedback.append(ACT_THROUGH_FUNCTIONS)
+                continue
+            if not cut_off and self._done_summary is None and self._asked():
                 # The model needs the user (the prompt says: use say). Another
                 # turn would only ask again on the same screen; the user
                 # answers with a new request.
@@ -2105,6 +2624,14 @@ class Brain:
                     result.error = "model said done but its last action changed nothing on screen (no turns left)"
                     break
                 p = await self._verify_done(summary) if self.cfg.verify_done else None
+                if self.killswitch.stopped:
+                    result.status, result.summary = "stopped", self.killswitch.reason or "stopped"
+                    break
+                if self.interrupted.is_set():
+                    # Replan from a fresh frame without verifying the old turn again.
+                    self._done_summary = None
+                    self._turn_mutated = False
+                    continue
                 result.verified_p = p
                 if self.cfg.verify_done and not self.cfg.dry_run and p is None:
                     # The action may have succeeded. A missing verdict is no reason to repeat it.

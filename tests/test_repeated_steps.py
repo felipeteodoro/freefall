@@ -110,8 +110,10 @@ def test_the_same_steps_inside_a_longer_turn_count():
 
 
 def test_a_message_typed_and_sent_twice_is_never_sent_a_third_time():
-    # WhatsApp: click the chat, type, Return. The third copy would send a third message.
-    send = 'click 200 300\ntype "see you at 8"\npress return\n'
+    # WhatsApp, the chat open: type, Return. The third copy would send a third
+    # message. (Typing right after a click on a chat waits for a look at it:
+    # test_chat_target_check.)
+    send = 'type "see you at 8"\npress return\n'
     brain, provider, backend, _ = _live(send)
     _screen_moves_after_each_action(brain)
     result = asyncio.run(brain.run("tell Ana I will be there at 8"))

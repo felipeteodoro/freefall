@@ -15,8 +15,36 @@ local). Atualizado a cada rodada de trabalho.
 | `integrate/upstream-prs` | 8 PRs do projeto original aprovados na triagem | revisado ("ship"), no `felipe/dev` |
 | `fix/background-replan-loop` | problema 2: para de repetir os mesmos passos | revisado ("ship"), no `felipe/dev` |
 | `fix/context-and-mode` | problemas 5 e 7: contexto velho e modo emprestado | revisado ("ship"), no `felipe/dev` |
-| `fix/computer-use-text-replies` | problema 6 | revisor pediu ajustes: refeito na rodada 3 |
-| `fix/background-focus-gate` | problema 3 | revisor pediu ajustes (um deles de segurança): refeito na rodada 3 |
+| `fix/computer-use-text-replies` | problema 6 (1ª versão) | substituído pela v2 |
+| `fix/background-focus-gate` | problema 3 (1ª versão) | substituído pela v2 |
+| `integrate/upstream-prs-r2` | 9 PRs do projeto original aprovados na rodada 2 | revisado ("ship"), no `felipe/dev` |
+| `fix/brain-followups` | resposta cortada, modo emprestado, texto digitado no histórico | revisado ("ship"), no `felipe/dev` |
+| `fix/computer-use-text-replies-v2` | problema 6, refeito | revisado ("ship"), no `felipe/dev` |
+| `fix/message-target-check` | problema 4: confere a conversa antes de digitar | revisado ("ship"), no `felipe/dev` |
+| `fix/mic-followups` | microfone: troca de perfil do AirPods | em revisão |
+| `fix/background-focus-gate-v2` | problema 3, refeito | em revisão |
+| `fix/message-target-followups` | ajustes menores do problema 4 | conferido, no `felipe/dev` |
+
+## Rodada 3: resultado (16/12, 19:15)
+
+**Entrou no `felipe/dev`** (suíte Python completa fora do sandbox depois de cada merge; a última deu 3517 passando, 35 pulados, nenhuma falha; ruff limpo):
+
+- **9 PRs do projeto original** (#261, #629, #494, #438, #782, #665, #653, #690 e #495), um commit por PR. O #665 precisou de merge manual no filtro em Rust; os testes em Rust não rodaram (não há `cargo` neste Mac).
+- **Cérebro:**
+  - uma resposta cortada do Gemini (qualquer motivo de fim diferente de STOP) perde só a linha incompleta, e a tarefa continua;
+  - uma tarefa com resposta cortada não é dada como concluída antes da hora;
+  - o modo emprestado fica preso à tarefa e volta mesmo se ela for parada cedo;
+  - o texto digitado não fica no histórico de tarefas que não terminaram.
+- **Computer Use (problema 6):** uma resposta que imita comandos em texto não é falada. O modelo recebe um aviso para agir pelas funções e, se repetir, a tarefa falha. Fala citada ou relatada ("A Ana escreveu: ...") e pedidos ao usuário (escanear o QR code) continuam sendo respostas. A instrução "aja só pelas funções" vai só ao planejador, nunca no modo Guide.
+- **Contato certo (problema 4):** numa tarefa de mensagem, depois de um clique ou tecla que pode trocar de conversa, digitar e enviar ficam para o turno seguinte, depois que o planejador olha o cabeçalho da conversa. Um campo de busca de verdade não segura a digitação; caixas de mensagem com nome de canal ("Message #research") contam como caixa de mensagem. Custo: um turno a mais por mensagem quando o app não informa onde está o foco.
+- **Ajustes do contato certo** (`fix/message-target-followups`): só os nomes do próprio campo contam (título, rótulo, placeholder, id), da mesma forma no cérebro e no app; a palavra de busca precisa vir sozinha ("Busca Pé" e "Pesquisa de Campo" não são campos de busca); mais jeitos de pedir mensagem ("pede pro edgar...", "lembra a Ana da reunião", "let the team know", "agradece a Ana", "texta o Lucas") e menos falsos positivos ("pede um Uber pra casa", "ask ChatGPT to..."). Numa lista de 92 pedidos reais, nenhum deixou de ser reconhecido e 14 passaram a ser; só "chama o Lucas" (pode ser ligação) fica de fora.
+
+**Em revisão ou correção:**
+
+- **Microfone** (`fix/mic-followups`): o orçamento de reconstruções zera a cada aperto; a leitura em 0 Hz (troca de perfil do Bluetooth) espera sem travar a tela e desiste com "Microphone unavailable" depois de 10 s (3 s no início); o motor antigo só é fechado depois de o novo ler um formato válido; buffers atrasados não vazam para depois do fim da fala nem para o próximo aperto. Testes do microfone: 56 passando fora do sandbox.
+- **Confirmações v2** (`fix/background-focus-gate-v2`): os dois bloqueios de segurança da primeira revisão foram corrigidos. Return numa caixa de várias linhas ou dentro de uma página sempre pede confirmação, e depois de uma confirmação sem resposta toda linha arriscada pergunta de novo.
+
+**App instalado:** `~/Applications/Freefall.app` é o build do `felipe/dev` 5b8b0df (rodada 2). O original está em `backup/Freefall-0.2.0-original.zip`.
 
 ## Rodada 2: resultado (16/12, ~04:15)
 
@@ -129,39 +157,12 @@ verificação TLS); #380, #277, #242, #84, #799 (dependências); #447 (script qu
 - **Problemas 2 e 5:** o `main` já tem uma trava contra passos repetidos (`loop.py`); nenhum PR resolve o caso da janela coberta.
 - **Problema 6:** nenhum PR trata a resposta em texto do Computer Use.
 
-## Próximos passos (atualizado 16/12, 09:40)
+## Próximos passos (atualizado 16/12, tarde)
 
-A rodada 3 estava pronta às 04:14, mas não rodou: a sessão do Claude Code ficou
-congelada das ~04:50 às 09:37 (provavelmente o Mac/app pausou com a tela apagada).
-O roteiro dela está guardado e pode ser relançado como está:
-
-1. **Problema 6 (Computer Use), v2:** aplicar os pontos do revisor. Não marcar
-   como ação frases que falam com o usuário ("estou esperando você..."), contar só
-   linhas que são comandos de verdade, e mandar ao modelo de Computer Use uma
-   instrução própria de "aja só por funções".
-2. **Problema 3 (confirmações), v2:**
-   - tipos Rust do protocolo;
-   - um contador separado para confirmações sem resposta;
-   - liberar o Return automático **só** em barra de endereço e campos de busca;
-     caixas de mensagem continuam pedindo;
-   - não mostrar URLs cruas no motivo de parada.
-3. **Microfone, follow-ups:**
-   - um teste que pega a linha exata do fix;
-   - interfaces multicanal com layout "Unknown";
-   - reconstrução do tap mais tolerante;
-   - uma nova tentativa quando o `engine.start()` falha na troca de perfil do Bluetooth.
-4. **Cérebro:**
-   - resposta cortada do Gemini (#770): descartar só a última linha incompleta,
-     em vez de encerrar a tarefa;
-   - restaurar o modo emprestado mesmo se a tarefa for cancelada antes de começar;
-   - tirar texto digitado do histórico de tarefas que não terminaram.
-5. **Problema 4 (contato errado):** antes de digitar e enviar num app de
-   mensagens, conferir que a conversa aberta é a do destinatário pedido.
-6. **Integrar os PRs aprovados na rodada 2:** #261, #629, #494, #438, #782, #665,
-   #653 e #690, mais o #495 se aplicar limpo.
-7. **Build do app** do `felipe/dev` numa pasta separada (`app/build/`), sem
-   substituir o `~/Applications/Freefall.app`. Como a assinatura é ad-hoc, o
-   macOS vai pedir de novo as permissões (Microfone, Gravação de Tela,
-   Acessibilidade, Monitoramento de Entrada). Alternativa: `FREEFALL_LOCAL_SIGN=1`,
-   que cria uma identidade local estável para as permissões sobreviverem a
-   rebuilds. Isso cria um keychain próprio, então fica a critério do Felipe.
+1. Terminar as revisões do microfone e das confirmações v2 e integrar no `felipe/dev`.
+2. Build do app com a rodada 3 e teste no Mac: AirPods (apertar várias vezes seguidas, tirar e pôr os fones), WhatsApp (mensagem para o Lucas Vieira) e Brave (aba nova com URL e Return).
+3. Decisão do Felipe: `FREEFALL_LOCAL_SIGN=1` cria um keychain e uma identidade local para as permissões do macOS sobreviverem a rebuilds.
+4. Depois:
+   - o cliente macOS mandar o `subrole` do foco (campos de busca nativos aparecem como AXTextField com subrole AXSearchField);
+   - Windows e Rust: caixas de várias linhas aparecem como "field" e o Return ainda passa pela nota do avaliador;
+   - itens "talvez" da triagem: #392 (manter o `brain.log`), #353, #417, #479.

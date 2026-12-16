@@ -11,7 +11,7 @@ from PIL import Image
 from .. import draw
 from ..act.quartz import DryRunBackend
 from ..act.executor import Executor, ExecResult
-from ..brain.loop import STOPPED_BEFORE_SEND, Brain
+from ..brain.loop import OWN_NAMES, STOPPED_BEFORE_SEND, Brain, is_search_field
 from ..clock import ActionTiming
 from ..commands import COORD_VERBS, ELEMENT_REF_VERBS, GUIDE_VERBS, MUTATING, Command, describe_command, parse_line
 from ..elements import _clean_text
@@ -218,6 +218,27 @@ def scripted(spec: str | None) -> bool:
     return (spec or "").partition(":")[0].strip().lower() in SCRIPTED_VENDORS
 
 
+def _observed(reply) -> dict[str, str]:
+    """How the client says it ran a line (its result's `observed`): `via`
+    (ax-focus: a click focused a text field), the element's `role`, and
+    `search` ("1") when its role and own names (title, label, placeholder,
+    id: `OWN_NAMES`) make it a search
+    field (`is_search_field`: a one-line field, not a message box). The
+    brain reads these only (Brain._focused_field); the element's name and
+    value stay out."""
+    obs = reply.get("observed") if isinstance(reply, dict) else None
+    if not isinstance(obs, dict):
+        return {}
+    out = {}
+    for k in ("via", "role"):
+        v = _clean_text(obs.get(k))
+        if v:
+            out[k] = v[:64]
+    if is_search_field(out.get("role"), (obs.get(k) for k in OWN_NAMES)):
+        out["search"] = "1"
+    return out
+
+
 class WireSink(Executor):
     def __init__(self, session, scripted=False):
         super().__init__(DryRunBackend(), session.clock)
@@ -307,7 +328,7 @@ class WireSink(Executor):
         client_t = (
             float(at) if isinstance(at, (int, float)) and not isinstance(at, bool) and math.isfinite(at) else None
         )
-        return ExecResult(cmd, posted_t=s.clock.now(), posted_client_t=client_t)
+        return ExecResult(cmd, posted_t=s.clock.now(), posted_client_t=client_t, observed=_observed(reply))
 
 
 # Client refusals the planner can work around. Nothing was posted for any of
@@ -622,6 +643,10 @@ class SessionBrain(Brain):
         return result
 
     async def raw(self, lines):
+        # Direct batches (MCP act, Live act, Insert) get the safety gate on
+        # every line but not the chat target check (Brain._holds_for_chat):
+        # they are not planned in turns, so no newer screenshot comes to wait
+        # for. A caller that clicks a chat and types in one batch is not held.
         frame = self.ring.newest()
         if not frame or not lines:
             raise ValueError("need a frame and at least one command")

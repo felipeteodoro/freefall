@@ -20,6 +20,8 @@ TMP_PATH = "hard-codes /tmp, which Windows does not have"
 LOOPBACK = "the no-network guard trips on the Windows event loop's loopback socket pair"
 
 WINDOWS_KNOWN_FAILURES: dict[str, str] = {
+    # tests/test_chat_target_check.py
+    "tests/test_chat_target_check.py::test_in_a_session_held_lines_never_reach_the_app_and_the_task_goes_on": TMP_PATH,
     # tests/test_chatgpt_provider.py
     "tests/test_chatgpt_provider.py::test_a_codex_that_cannot_turn_off_the_shell_is_refused": POSIX_UID,
     "tests/test_chatgpt_provider.py::test_a_hung_turn_times_out_and_is_interrupted": POSIX_UID,
