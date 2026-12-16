@@ -10,7 +10,7 @@ from PIL import Image
 from .. import draw
 from ..act.quartz import DryRunBackend
 from ..act.executor import Executor, ExecResult
-from ..brain.loop import STOPPED_BEFORE_SEND, Brain, is_search_field
+from ..brain.loop import OWN_NAMES, STOPPED_BEFORE_SEND, Brain, is_search_field
 from ..clock import ActionTiming
 from ..commands import COORD_VERBS, ELEMENT_REF_VERBS, GUIDE_VERBS, MUTATING, Command, describe_command, parse_line
 from ..elements import _clean_text
@@ -217,7 +217,8 @@ def scripted(spec: str | None) -> bool:
 def _observed(reply) -> dict[str, str]:
     """How the client says it ran a line (its result's `observed`): `via`
     (ax-focus: a click focused a text field), the element's `role`, and
-    `search` ("1") when its role and title, label or id make it a search
+    `search` ("1") when its role and own names (title, label, placeholder,
+    id: `OWN_NAMES`) make it a search
     field (`is_search_field`: a one-line field, not a message box). The
     brain reads these only (Brain._focused_field); the element's name and
     value stay out."""
@@ -229,7 +230,7 @@ def _observed(reply) -> dict[str, str]:
         v = _clean_text(obs.get(k))
         if v:
             out[k] = v[:64]
-    if is_search_field(out.get("role"), (obs.get(k) for k in ("title", "label", "id"))):
+    if is_search_field(out.get("role"), (obs.get(k) for k in OWN_NAMES)):
         out["search"] = "1"
     return out
 

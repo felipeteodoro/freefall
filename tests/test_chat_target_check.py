@@ -27,7 +27,14 @@ import json
 import pytest
 
 from freefall.act.executor import ExecResult
-from freefall.brain.loop import MESSAGE_WORDS, is_messaging, is_search_field, may_switch_chat, types_or_sends
+from freefall.brain.loop import (
+    MESSAGE_WORDS,
+    field_kind,
+    is_messaging,
+    is_search_field,
+    may_switch_chat,
+    types_or_sends,
+)
 from freefall.brain.prompt import MESSAGING_HINT
 from freefall.commands import parse_line
 from freefall.decide.fake import FakeDecider
@@ -307,6 +314,13 @@ def test_dry_run_has_nothing_to_check():
         ("would you ask Ana whether she is free", (), True),
         ("remind Lucas to bring the charger", (), True),
         ("write to Lucas that I'm late", (), True),
+        ("notify Lucas I'm late", (), True),
+        ("texta o Lucas", (), True),
+        ("agradece a Ana", (), True),
+        ("drop Ana a line", (), True),
+        ("tell the team that the build is done", (), True),
+        ("pede pro Edgar trazer o bolo", (), True),  # a name that ends like an infinitive
+        ("chama o Oscar pra jantar", (), True),
         # Not messages, though some words could name a chat app.
         ("open YouTube in Brave", (), False),
         ("abre o YouTube no Brave", ("Brave Browser",), False),
@@ -340,6 +354,20 @@ def test_dry_run_has_nothing_to_check():
         ("can you tell me the time", (), False),
         ("remind me to drink water", (), False),
         ("write to the file", (), False),
+        ("ask ChatGPT to summarize this page", (), False),
+        ("ask Siri to set a timer", (), False),
+        ("write to stdout", (), False),
+        ("let Docker know", (), False),
+        ("remind Chrome to update", (), False),
+        ("pede um Uber pra casa", (), False),
+        ("chama o Uber pra casa", (), False),
+        ("pede o almoço pra casa", (), False),
+        ("pede pra abrir o Chrome", (), False),
+        ("lembra de comprar pão", (), False),
+        ("lembra a senha do wifi", (), False),
+        ("deseja aplicar as mudanças para todos", (), False),
+        ("can you tell the time in Tokyo", (), False),
+        ("tell the difference between a and b", (), False),
     ],
 )
 def test_message_tasks(task, apps, expected):
@@ -533,6 +561,17 @@ def test_typing_by_id_into_a_message_box_named_after_research_after_a_row_click_
         ("AXTextField", ["Type a message", "search"], False),
         ("AXTextField", ["Mensagem para Pesquisa de Campo"], False),
         ("AXTextField", ["Research notes"], False),  # does not start with the word
+        ("AXTextField", ["Search"], True),
+        ("AXTextField", ["Pesquisar"], True),
+        ("AXTextField", ["Search or start new chat"], True),
+        ("AXTextField", ["searchField"], True),
+        ("AXTextField", ["Search (⌘K)"], True),
+        # The word must stand alone: names of people, groups and other fields.
+        ("AXTextField", ["Busca Pé"], False),
+        ("AXTextField", ["Procurador Silva"], False),
+        ("AXTextField", ["Pesquisa de Campo"], False),
+        ("AXTextField", ["Searching for Lucas"], False),
+        ("AXTextField", ["Procurar destinatário"], False),
         ("AXTextField", [], False),
         ("AXButton", ["Search"], False),
         (None, ["Search"], False),
@@ -542,6 +581,36 @@ def test_what_counts_as_a_search_field(role, names, expected):
     assert is_search_field(role, names) is expected
     if role is not None:
         assert _observed_flag(role, names) is expected
+
+
+@pytest.mark.parametrize(
+    "el, expected",
+    [
+        (dict(role="AXTextField", placeholder="Search"), "search"),
+        (dict(role="AXTextField", help="Search"), "text"),  # a tooltip is not the field's name
+        (dict(role="AXTextField", ancestor="Search"), "text"),  # nor is a named group around it
+        (dict(role="AXTextField", title="Pesquisar", help="Message Lucas"), "search"),
+        (dict(role="AXTextArea", title="Search"), "text"),
+        (dict(role="AXRow", title="Search"), None),
+    ],
+)
+def test_a_field_is_a_search_field_by_its_own_names_in_the_table_and_the_sink_alike(el, expected):
+    from freefall.server.dispatch import _observed
+
+    assert field_kind(el) == expected
+    if expected is not None:
+        sink = _observed({"observed": {"via": "ax-focus", **el}})
+        assert (sink.get("search") == "1") is (expected == "search")
+
+
+def test_a_switcher_shortcut_then_a_name_and_return_holds_the_message():
+    # Slack's or Discord's cmd+k: the name runs, Return opens a chat, the message waits.
+    script = f'press cmd+k\ntype "Lucas Vieira"\npress return\ntype "{SENT}"\npress return\n'
+    brain, provider, backend = run([script, SEND])
+    result = asyncio.run(brain.run(TASK))
+    assert result.status == "done" and result.turns == 2
+    assert typed(backend) == ["Lucas Vieira", SENT] and returns(backend) == 2
+    assert f'type "{SENT}" (held: press return ran first' in contexts(provider)[1]
 
 
 def _observed_flag(role, names):
