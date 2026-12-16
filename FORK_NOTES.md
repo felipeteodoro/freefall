@@ -21,7 +21,7 @@ local). Atualizado a cada rodada de trabalho.
 | `fix/brain-followups` | resposta cortada, modo emprestado, texto digitado no histórico | revisado ("ship"), no `felipe/dev` |
 | `fix/computer-use-text-replies-v2` | problema 6, refeito | revisado ("ship"), no `felipe/dev` |
 | `fix/message-target-check` | problema 4: confere a conversa antes de digitar | revisado ("ship"), no `felipe/dev` |
-| `fix/mic-followups` | microfone: troca de perfil do AirPods | em revisão |
+| `fix/mic-followups` | microfone: troca de perfil do AirPods | revisado ("ship"), no `felipe/dev` |
 | `fix/background-focus-gate-v2` | problema 3, refeito | em revisão |
 | `fix/message-target-followups` | ajustes menores do problema 4 | conferido, no `felipe/dev` |
 
@@ -39,9 +39,10 @@ local). Atualizado a cada rodada de trabalho.
 - **Contato certo (problema 4):** numa tarefa de mensagem, depois de um clique ou tecla que pode trocar de conversa, digitar e enviar ficam para o turno seguinte, depois que o planejador olha o cabeçalho da conversa. Um campo de busca de verdade não segura a digitação; caixas de mensagem com nome de canal ("Message #research") contam como caixa de mensagem. Custo: um turno a mais por mensagem quando o app não informa onde está o foco.
 - **Ajustes do contato certo** (`fix/message-target-followups`): só os nomes do próprio campo contam (título, rótulo, placeholder, id), da mesma forma no cérebro e no app; a palavra de busca precisa vir sozinha ("Busca Pé" e "Pesquisa de Campo" não são campos de busca); mais jeitos de pedir mensagem ("pede pro edgar...", "lembra a Ana da reunião", "let the team know", "agradece a Ana", "texta o Lucas") e menos falsos positivos ("pede um Uber pra casa", "ask ChatGPT to..."). Numa lista de 92 pedidos reais, nenhum deixou de ser reconhecido e 14 passaram a ser; só "chama o Lucas" (pode ser ligação) fica de fora.
 
+- **Microfone** (`fix/mic-followups`): o orçamento de reconstruções zera a cada aperto; a leitura em 0 Hz (troca de perfil do Bluetooth) espera sem travar a tela, relendo o hardware por um motor novo, e desiste com "Microphone unavailable" depois de 10 s (3 s no início); o motor antigo só é fechado depois de o novo ler um formato válido; buffers atrasados não vazam para depois do fim da fala nem para o próximo aperto; soltar a tecla antes de o microfone ficar pronto mostra "Microphone was not ready" sem mandar nada ao cérebro. Testes Swift fora do sandbox: Core 268, Client 204, App 49, todos passando.
+
 **Em revisão ou correção:**
 
-- **Microfone** (`fix/mic-followups`): o orçamento de reconstruções zera a cada aperto; a leitura em 0 Hz (troca de perfil do Bluetooth) espera sem travar a tela e desiste com "Microphone unavailable" depois de 10 s (3 s no início); o motor antigo só é fechado depois de o novo ler um formato válido; buffers atrasados não vazam para depois do fim da fala nem para o próximo aperto. Testes do microfone: 56 passando fora do sandbox.
 - **Confirmações v2** (`fix/background-focus-gate-v2`): os dois bloqueios de segurança da primeira revisão foram corrigidos. Return numa caixa de várias linhas ou dentro de uma página sempre pede confirmação, e depois de uma confirmação sem resposta toda linha arriscada pergunta de novo.
 
 **App instalado:** `~/Applications/Freefall.app` é o build do `felipe/dev` 5b8b0df (rodada 2). O original está em `backup/Freefall-0.2.0-original.zip`.
@@ -159,7 +160,7 @@ verificação TLS); #380, #277, #242, #84, #799 (dependências); #447 (script qu
 
 ## Próximos passos (atualizado 16/12, tarde)
 
-1. Terminar as revisões do microfone e das confirmações v2 e integrar no `felipe/dev`.
+1. Terminar os últimos ajustes das confirmações v2 e integrar no `felipe/dev`.
 2. Build do app com a rodada 3 e teste no Mac: AirPods (apertar várias vezes seguidas, tirar e pôr os fones), WhatsApp (mensagem para o Lucas Vieira) e Brave (aba nova com URL e Return).
 3. Decisão do Felipe: `FREEFALL_LOCAL_SIGN=1` cria um keychain e uma identidade local para as permissões do macOS sobreviverem a rebuilds.
 4. Depois:
