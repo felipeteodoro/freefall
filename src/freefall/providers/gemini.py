@@ -7,7 +7,7 @@ from typing import AsyncIterator, Sequence
 
 from ..redact import redact_provider_text
 from ._http import sse_json
-from .base import Frame, Message, ProviderError, StreamTiming, ToolSpec
+from .base import Frame, Message, ProviderError, ReplyCutOff, StreamTiming, ToolSpec
 
 
 def default_thinking(model: str) -> dict | None:
@@ -112,10 +112,6 @@ class GeminiProvider:
                         self.timing.input_tokens = usage.get("promptTokenCount")
                         self.timing.output_tokens = usage.get("candidatesTokenCount")
                     for cand in ev.get("candidates", []):
-                        # A cutoff can arrive with the last fragment. Do not
-                        # yield that text or let EOF complete an unfinished line.
-                        if cand.get("finishReason") == "MAX_TOKENS":
-                            raise ProviderError("Gemini response cut off at the token limit (MAX_TOKENS)")
                         for part in cand.get("content", {}).get("parts", []):
                             text = part.get("text")
                             if text and not part.get("thought"):
@@ -125,6 +121,12 @@ class GeminiProvider:
                                 if not yielded:
                                     yielded = not retried or not text.isspace()
                                 yield text
+                        # A cutoff can arrive with the last fragment. Its text
+                        # is yielded (a line it ends is complete), but the
+                        # reply never ends normally: EOF must not complete an
+                        # unfinished last line (ReplyCutOff).
+                        if cand.get("finishReason") == "MAX_TOKENS":
+                            raise ReplyCutOff("Gemini response cut off at the token limit (MAX_TOKENS)")
             except ProviderError as exc:
                 if not yielded and _drop_thinking_for_retry(payload, exc):
                     retried = True

@@ -19,6 +19,9 @@ Adapter conventions (all providers, including the OpenAI ones):
   position in the reply and the attempt it belongs to. The brain then runs
   each line once (`brain/stream_guard.py`). Plain `str` deltas are taken as
   they come.
+- A reply that stopped at `max_tokens` must not end like a complete one:
+  yield its text, then raise `ReplyCutOff`, so its unfinished last line
+  never runs.
 """
 
 from __future__ import annotations
@@ -36,6 +39,7 @@ __all__ = [
     "Provider",
     "StreamTiming",
     "ProviderError",
+    "ReplyCutOff",
     "Delta",
 ]
 
@@ -65,6 +69,14 @@ class ProviderError(RuntimeError):
         from ..redact import redact
 
         super().__init__(*(redact(a) if isinstance(a, str) else a for a in args))
+
+
+class ReplyCutOff(ProviderError):
+    """The reply stopped at the output token limit (`max_tokens`). Raised
+    after the reply's last text: the lines it finished stand, and its last
+    line may be unfinished. The planner loop drops that line, never runs it,
+    and tells the model on its next turn. Any other caller sees a
+    ProviderError, as for a failed call."""
 
 
 @dataclass
