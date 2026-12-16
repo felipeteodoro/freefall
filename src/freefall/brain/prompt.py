@@ -136,12 +136,19 @@ OPEN_COMMAND_LINE = (
 )
 
 # Background mode acts inside one app at a time without the user's focus or
-# pointer. Said every turn, because a model's habit is Spotlight first.
+# pointer. Said every turn, because a model's habit is Spotlight first. The
+# screenshot is the whole display, and `open` never brings the app forward:
+# the app the keys go to can be hidden behind other windows, and a planner
+# that reads an unchanged screenshot as failure runs the same steps again.
 BACKGROUND_HINT = (
     "Mode: background. You act inside app windows while the user keeps their own pointer and keyboard focus. "
     "Keys go to the app you last opened or clicked in, so system-wide shortcuts (Spotlight, the app switcher, "
     'Mission Control) do nothing: open or switch apps with open "Name", and click inside a window before '
-    "typing or pressing keys there."
+    'typing or pressing keys there. open "Name" does not bring the app to the front: its window may stay '
+    "behind other windows, so the screenshot may not show it or what your keys did there. A line marked ok "
+    "under Confirmed commands ran; a screenshot that did not change is not evidence that it failed. Never run "
+    'steps again only because you cannot see their result: tell the user with say "..." what you did and '
+    "what you cannot see."
 )
 
 GRID_NOTE = "coordinates are on a 0-1000 grid over the attached screenshot: 0 0 is top-left, 1000 1000 bottom-right"
