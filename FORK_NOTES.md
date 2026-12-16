@@ -22,10 +22,10 @@ local). Atualizado a cada rodada de trabalho.
 | `fix/computer-use-text-replies-v2` | problema 6, refeito | revisado ("ship"), no `felipe/dev` |
 | `fix/message-target-check` | problema 4: confere a conversa antes de digitar | revisado ("ship"), no `felipe/dev` |
 | `fix/mic-followups` | microfone: troca de perfil do AirPods | revisado ("ship"), no `felipe/dev` |
-| `fix/background-focus-gate-v2` | problema 3, refeito | em revisão |
+| `fix/background-focus-gate-v2` | problema 3, refeito | revisado ("ship"), no `felipe/dev` |
 | `fix/message-target-followups` | ajustes menores do problema 4 | conferido, no `felipe/dev` |
 
-## Rodada 3: resultado (16/12, 19:15)
+## Rodada 3: resultado (16/12, noite)
 
 **Entrou no `felipe/dev`** (suíte Python completa fora do sandbox depois de cada merge; a última deu 3517 passando, 35 pulados, nenhuma falha; ruff limpo):
 
@@ -41,9 +41,7 @@ local). Atualizado a cada rodada de trabalho.
 
 - **Microfone** (`fix/mic-followups`): o orçamento de reconstruções zera a cada aperto; a leitura em 0 Hz (troca de perfil do Bluetooth) espera sem travar a tela, relendo o hardware por um motor novo, e desiste com "Microphone unavailable" depois de 10 s (3 s no início); o motor antigo só é fechado depois de o novo ler um formato válido; buffers atrasados não vazam para depois do fim da fala nem para o próximo aperto; soltar a tecla antes de o microfone ficar pronto mostra "Microphone was not ready" sem mandar nada ao cérebro. Testes Swift fora do sandbox: Core 268, Client 204, App 49, todos passando.
 
-**Em revisão ou correção:**
-
-- **Confirmações v2** (`fix/background-focus-gate-v2`): os dois bloqueios de segurança da primeira revisão foram corrigidos. Return numa caixa de várias linhas ou dentro de uma página sempre pede confirmação, e depois de uma confirmação sem resposta toda linha arriscada pergunta de novo.
+- **Confirmações (problema 3)** (`fix/background-focus-gate-v2`): o Return na barra de endereço do navegador (e em campos de busca fora de páginas) não pede mais confirmação nem para a tarefa. Return numa caixa de várias linhas (WhatsApp, Messages, Slack) ou em qualquer campo dentro de uma página sempre pede, mesmo se o pedido for dividido em vários turnos; Return junto de outra tecla (shift, tab) também pede. Depois de uma confirmação sem resposta, toda linha arriscada pergunta de novo, e a segunda sem resposta para a tarefa. O app passou a informar ao cérebro se o foco está dentro de uma página (`ax_focus.web`, no protocolo e nos tipos Rust). A confirmação mostra o nome do elemento como texto do app, e o planejador não vê esse nome numa linha negada.
 
 **App instalado:** `~/Applications/Freefall.app` é o build do `felipe/dev` 5b8b0df (rodada 2). O original está em `backup/Freefall-0.2.0-original.zip`.
 
@@ -158,12 +156,11 @@ verificação TLS); #380, #277, #242, #84, #799 (dependências); #447 (script qu
 - **Problemas 2 e 5:** o `main` já tem uma trava contra passos repetidos (`loop.py`); nenhum PR resolve o caso da janela coberta.
 - **Problema 6:** nenhum PR trata a resposta em texto do Computer Use.
 
-## Próximos passos (atualizado 16/12, tarde)
+## Próximos passos (atualizado 16/12, noite)
 
-1. Terminar os últimos ajustes das confirmações v2 e integrar no `felipe/dev`.
-2. Build do app com a rodada 3 e teste no Mac: AirPods (apertar várias vezes seguidas, tirar e pôr os fones), WhatsApp (mensagem para o Lucas Vieira) e Brave (aba nova com URL e Return).
-3. Decisão do Felipe: `FREEFALL_LOCAL_SIGN=1` cria um keychain e uma identidade local para as permissões do macOS sobreviverem a rebuilds.
-4. Depois:
+1. Build do app com a rodada 3 e teste no Mac: AirPods (apertar várias vezes seguidas, tirar e pôr os fones), WhatsApp (mensagem para o Lucas Vieira) e Brave (aba nova com URL e Return).
+2. Assinatura local estável: Felipe aprovou. A identidade "Freefall Local Signing" está no keychain próprio `freefall-signing` (só neste Mac); o app é assinado com ela e o cérebro dentro dele continua ad-hoc. Depois de liberar as permissões uma vez, os próximos builds as mantêm.
+3. Depois:
    - o cliente macOS mandar o `subrole` do foco (campos de busca nativos aparecem como AXTextField com subrole AXSearchField);
    - Windows e Rust: caixas de várias linhas aparecem como "field" e o Return ainda passa pela nota do avaliador;
    - itens "talvez" da triagem: #392 (manter o `brain.log`), #353, #417, #479.
