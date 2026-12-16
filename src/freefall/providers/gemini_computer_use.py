@@ -140,12 +140,22 @@ _ANNOUNCES_ACTION = re.compile(
     r"pesquisando|enviando)\b",
     re.I,
 )
-# Someone else's words: a sentence with a colon or a reporting verb ("A Ana
-# escreveu: Vou mandar ...", "Vamos acessar o site amanhã, disse o Carlos",
-# "Ana wrote: I'll send it") reports speech; it announces nothing.
-_REPORTS = re.compile(
-    r":|\b(?:diz|disse|dizia|dizendo|escreveu|escreve|respondeu|responde|perguntou|falou|contou|avisou|"
+# Someone else's words: a sentence with a reporting verb ("Vamos acessar o
+# site amanhã, disse o Carlos", "A Ana escreveu ...") reports speech; it
+# announces nothing.
+_REPORT_VERBS = re.compile(
+    r"\b(?:diz|disse|dizia|dizendo|escreveu|escreve|respondeu|responde|perguntou|falou|contou|avisou|"
     r"says|said|saying|wrote|writes|replied|replies|asked|told)\b",
+    re.I,
+)
+# A colon or a spaced dash introduces someone's words ("Ana: vou mandar ...",
+# "Carlos — I'll open at 9") unless the text before it announces an action
+# itself ("Vou digitar: oi Ana").
+_REPORT_MARK = re.compile(r":|\s[\u2014\u2013]\s")
+# A first sentence that is only this ("Ok.", "Certo!") is skipped: the next
+# one says what the model is about to do.
+_INTERJECTION = re.compile(
+    r"(?:ok|okay|certo|claro|entendido|beleza|perfeito|tudo bem|sure|alright|all right|got it)[\s.!,]*",
     re.I,
 )
 _QUOTED = re.compile(r'"(?:[^"\\\n]|\\.)*"')
@@ -158,7 +168,7 @@ _QUOTED_PROSE = re.compile(
     "|\u2018(?:[^\u2019\\n]|\u2019(?=\\w))*\u2019(?!\\w)"
     "|\u00ab[^\u00bb\\n]*\u00bb"
 )
-_FIRST_SENTENCE = re.compile(r"(?<=[.!?])\s+|\n")
+_SENTENCE_END = re.compile(r"(?<=[.!?])\s+|\n")
 _FENCE = re.compile(r"\s*```\w*\s*$")
 # A rejected line with more words than this is a sentence, not a command
 # with a slip in it ("click 500", "scroll down").
@@ -166,10 +176,11 @@ _MAX_SLIP_WORDS = 6
 
 
 def _line_kind(line: str) -> str | None:
-    """What a text line is: "action" when it reads as a Freefall action line
-    (`press return`, `click 500`), "talk" for a `say`/`done`/`note` line, and
-    None for anything else: prose, a heading, a question or a step for the
-    user ("Press Enter to send")."""
+    """What a text line is: "action" when it parses as a Freefall action line
+    (`press return`), "slip" when it reads as one with a slip in it
+    (`click 500`), "talk" for a `say`/`done`/`note` line, and None for
+    anything else: prose, a heading, a question or a step for the user
+    ("Press Enter to send")."""
     parsed = parse_line(line)
     if parsed is None:
         return None
@@ -189,7 +200,7 @@ def _line_kind(line: str) -> str | None:
     # A rejected line counts only when it reads as a command with a slip in
     # it: short, with no ':' or ',' after its first word ("press release:
     # Apple announced ...", "hold on, the page is loading" are sentences).
-    return "action" if len(bare.split()) <= _MAX_SLIP_WORDS and not any(c in rest for c in ":,") else None
+    return "slip" if len(bare.split()) <= _MAX_SLIP_WORDS and not any(c in rest for c in ":,") else None
 
 
 def _strip_quoted(text: str) -> str:
@@ -201,11 +212,13 @@ def imitates_actions(text: str) -> bool:
     out instead of making them:
 
     - every line reads as a Freefall command line (`press return`,
-      `type "..."`, a `done` line) and at least one is an action; a reply
-      with a heading, prose or a question beside its lines is an answer;
-    - or, when it asks the user nothing, its first sentence announces an
-      action ("I will click ...", "Vou clicar ..."), outside quotes and
-      reported speech.
+      `type "..."`, a `done` line) and at least one is an action, or one
+      opening line ("Ok, vou fazer assim:") comes before lines that all
+      parse as commands; a reply with more prose, a question or a list with
+      slips in it beside its lines is an answer;
+    - or, when it asks the user nothing, its first sentence (after an "Ok."
+      or a "Certo!") announces an action ("I will click ...", "Vou clicar
+      ..."), outside quotes and reported speech.
 
     Anything said to the user (a question, a handover, a request for
     confirmation) and a final answer are False."""
@@ -215,12 +228,31 @@ def imitates_actions(text: str) -> bool:
         return False
     lines = [line for line in text.splitlines() if line.strip() and not _FENCE.match(line)]
     kinds = [_line_kind(line) for line in lines]
-    if kinds and None not in kinds and "action" in kinds:
+    if kinds and None not in kinds and ("action" in kinds or "slip" in kinds):
         return True
-    if "?" in text:
+    if (
+        len(kinds) > 1
+        and kinds[0] is None
+        and "?" not in _strip_quoted(lines[0])
+        and all(k in ("action", "talk") for k in kinds[1:])
+        and "action" in kinds[1:]
+    ):
+        return True
+    if "?" in unquoted:
         return False
-    first = _FIRST_SENTENCE.split(unquoted.strip(), maxsplit=1)[0]
-    return not _REPORTS.search(first) and _ANNOUNCES_ACTION.search(first) is not None
+    return _announces_action(unquoted)
+
+
+def _announces_action(unquoted: str) -> bool:
+    """The first sentence (after interjections) announces an action, and is
+    not someone else's words."""
+    sentences = [part for part in _SENTENCE_END.split(unquoted.strip()) if part.strip()]
+    while sentences and _INTERJECTION.fullmatch(sentences[0].strip()):
+        sentences.pop(0)
+    if not sentences or _REPORT_VERBS.search(sentences[0]):
+        return False
+    head = _REPORT_MARK.split(sentences[0], maxsplit=1)[0]
+    return _ANNOUNCES_ACTION.search(head) is not None
 
 
 def denormalize_coord(value: int | float, size: int) -> int:

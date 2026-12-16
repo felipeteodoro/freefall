@@ -30,7 +30,7 @@ from freefall.clock import SessionClock
 from freefall.decide.fake import FakeDecider
 from freefall.providers import _http
 from freefall.providers import gemini_computer_use as cu
-from freefall.providers.base import Delta, Message
+from freefall.providers.base import Delta, Message, ReplyCutOff
 from freefall.providers.fake import FakeProvider
 from freefall.safety.gate import SafetyGate
 from freefall.safety.killswitch import KillSwitch
@@ -261,6 +261,34 @@ def test_held_narration_is_spoken_when_the_reply_breaks_off():
     assert backend.posted == []
 
 
+def test_a_cut_off_reply_is_neither_nudged_nor_silenced():
+    class CutOff(FakeProvider):
+        actions_as_text = False
+
+        async def stream(self, messages, **kw):
+            self.calls.append({"messages": messages})
+            if len(self.calls) == 1:
+                yield 'say "I will open a new tab"\n'
+                yield "press cm"  # the unfinished last line
+                # Even a flag left set must not count: the reply never ended.
+                self.actions_as_text = True
+                raise ReplyCutOff("response cut off", reason="max_tokens")
+            self.actions_as_text = False
+            yield 'say "Opened a new tab."\n'
+
+    brain, backend = make(max_turns=3)
+    brain.provider = CutOff()
+    result = asyncio.run(brain.run("open a new tab"))
+    second = brain.provider.calls[1]["messages"][1].content
+    # The cut-off reply's narration was said, the model was told it was cut
+    # off and was not told it wrote its actions as text.
+    assert brain.said[0] == "I will open a new tab"
+    assert "cut off at the output token limit" in second
+    assert "calling your computer-use functions" not in second
+    assert result.status == "asked" and result.summary == "Opened a new tab."
+    assert backend.posted == []
+
+
 def test_narration_with_a_function_call_is_spoken_before_the_action():
     brain, backend = make()
     with replies(text("I will click the search box.") + call("click_at", x=500, y=500), text("Done.")):
@@ -360,6 +388,22 @@ def test_the_live_grounder_request_has_no_planner_note():
         # What a type line would type is not read as talk to the user.
         'type "are you there?"\npress return',
         "type \u201cOi, tudo bem com você?\u201d\npress return",
+        # A question inside quotes asks the user nothing.
+        'Vou abrir o artigo "Como funciona?"',
+        'I will open the article "How does it work?"',
+        # An interjection first: the next sentence is the one that counts.
+        "Ok. Vou clicar no botão Enviar.",
+        "Certo! Vou abrir o WhatsApp Web.",
+        "Okay. I will click the search box.",
+        "Sure. Let me type the address.",
+        # A colon after an announced action does not make it someone's words.
+        "Vou digitar: oi Ana",
+        "I will type: hello Ana",
+        "Vou abrir o WhatsApp — e depois a conversa da Ana.",
+        "I will open WhatsApp — then the chat with Ana.",
+        # One opening line before lines that all parse as commands.
+        'Ok, vou fazer assim:\npress cmd+t\ntype "web.whatsapp.com"\npress return',
+        'Here is what I will do:\npress cmd+t\ntype "web.whatsapp.com"\npress return',
     ],
 )
 def test_text_that_writes_actions_is_recognised(reply):
@@ -421,6 +465,20 @@ def test_text_that_writes_actions_is_recognised(reply):
         'Mensagem enviada. A Ana respondeu: "vou mandar o documento amanhã"',
         # Only a reply that starts by announcing an action counts.
         "I opened the chat. Now I will close the dialog.",
+        "Ok. A mensagem foi enviada.",
+        "Okay. The message was sent.",
+        # A colon or a spaced dash after a name: someone's words.
+        "Ana wrote: I'll send it tomorrow.",
+        "Ana — vou mandar o documento amanhã.",
+        "Carlos — I'll open the store at 9.",
+        "Vou buscar as crianças às 5 — disse a Ana.",
+        "I'll pick up the kids at 5 — Ana said.",
+        'Ana perguntou: "Você vem amanhã?"',
+        'Ana asked: "Are you coming tomorrow?"',
+        # An opening line counts only before lines that all parse as commands.
+        "Qual contato?\nclick 300 400",
+        "Resumo:\n- scroll down para ver mais\n- click no link",
+        "Resumo da conversa:\nA Ana disse que vem.\nclick 300 400",
     ],
 )
 def test_questions_and_final_answers_are_not_actions(reply):
