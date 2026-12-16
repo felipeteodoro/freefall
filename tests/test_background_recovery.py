@@ -324,10 +324,14 @@ def test_switching_back_without_planning_forgets_earlier_tasks(tmp_path, monkeyp
             for mode in ("dry-run", "background"):
                 if via == "set_mode":
                     await s.call("set_mode", mode=mode)
+                    assert s.mode == mode
                 else:
+                    # run_task lends its mode to that task only; going back
+                    # to the session's mode afterwards is a switch too.
                     await s.call("run_task", text="next tab", mode=mode)
+                    assert s.mode == mode
                     await s.job
-                assert s.mode == mode
+                    assert s.mode == "background"
             await client.ask("review itinerary")
             assert not s.stopped and len(model.calls) == 2
             prompt = model.calls[-1]["messages"][-1].content

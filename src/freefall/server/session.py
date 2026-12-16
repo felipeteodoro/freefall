@@ -368,6 +368,20 @@ class Session:
         if mode == "drive" and not self.consent:
             raise ValueError("drive requires explicit app consent")
 
+    async def restoring_mode(self, mode, work):
+        """Run a task's coroutine, then put back the session's own `mode`
+        however it ends (done, failed, stopped, cancelled). A run_task (MCP,
+        control channel) that names a mode borrows it for that task only: the
+        session's mode is the app's, and the app never hears of a change, so
+        a mode left behind ran every later request the user typed in it (a
+        dry run where the app showed Background). Going back is a mode change
+        like any other: the earlier tasks are dropped (#819), and Drive comes
+        back only while the app still consents to it."""
+        try:
+            return await work
+        finally:
+            self.mode = mode if mode != "drive" or self.consent else "dry-run"
+
     def scripted_ok(self, mode):
         """May a scripted model (fake:) send input in `mode`? Dry-run and
         Guide always (Guide never sends input). Otherwise only background
@@ -682,7 +696,8 @@ class Session:
                     self.consent = d["drive_consent"] is True
                     if not self.consent and self.mode == "drive":
                         await self.stop()
-                        self.mode = "dry-run"
+                        if self.mode == "drive":  # not when Drive was only a stopped run_task's
+                            self.mode = "dry-run"
             case "computer.command.results":
                 for r in d["results"]:
                     if r["cmd_id"] == getattr(self, "cmd_id", None):
@@ -971,7 +986,7 @@ class Session:
         self.current = t.id
         if not routine and user and self.private_capture and "routines" in self.capabilities and not b.cfg.guide:
             b.recording = Recording(t.title, self.target_app)
-        self.job = asyncio.create_task(self.plan(b, t, routine))
+        self.job = asyncio.create_task(self.restoring_mode(previous[0], self.plan(b, t, routine)))
         return self.describe(t)
 
     async def fresh(self):
@@ -1078,6 +1093,7 @@ class Session:
 
     def start_instant(self, text, intent, mode=None, decider=None, user=False):
         """Run an instant command as a task of its own (src/freefall/instant.py)."""
+        previous = self.mode
         self.mode = mode or self.mode
         t = self.tasks.add(text, activate=True)
         if user:
@@ -1086,7 +1102,7 @@ class Session:
             self.telemetry.event("task_start", task_id=t.id, mode=self.mode, instant=intent.kind)
         self.stopped.discard(t.id)
         self.current = t.id
-        self.job = asyncio.create_task(self.run_instant(t, intent, decider))
+        self.job = asyncio.create_task(self.restoring_mode(previous, self.run_instant(t, intent, decider)))
         return self.describe(t)
 
     def pointer_px(self, frame):
