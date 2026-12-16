@@ -67,8 +67,9 @@ RETURN_KEYCODES = frozenset({0x0D}) if sys.platform == "win32" else frozenset({3
 # line was never sent (server/dispatch.py WireSink.execute).
 STOPPED_BEFORE_SEND = "stopped_before_send"
 # A computer-use model that wrote its actions as text and called none of its
-# functions (the provider's `actions_as_text`): nothing ran. It is told once
-# to act; the next such reply in the task ends the run with this error.
+# functions (the provider's `actions_as_text`): nothing ran, and that text is
+# not spoken. It is told to act; a second such reply before it acts ends the
+# run with this error.
 TEXT_INSTEAD_OF_ACTING = "the model replied in text instead of acting"
 ACT_THROUGH_FUNCTIONS = (
     "Your last reply wrote actions as text, and text never runs: nothing happened on screen. "
@@ -373,7 +374,8 @@ class Brain:
         self._entering: set[str] = set()
         self._warned_steps: list[list[str]] = []
         self._restarted: str | None = None
-        self._text_nudged = False  # told to act through its functions (TEXT_INSTEAD_OF_ACTING), once per task
+        # Told to act through its functions (TEXT_INSTEAD_OF_ACTING); cleared by a turn that acts.
+        self._text_nudged = False
 
     # ------------------------------------------------------------------ utils
     def _log(self, type_: str, **fields) -> None:
@@ -1393,11 +1395,47 @@ class Brain:
         text_parts: list[str] = []
 
         done_queued = False
+        # A provider that sets `actions_as_text` (Gemini computer use) turns
+        # the text it gets into say lines, and only knows at the end of the
+        # reply whether that text wrote actions out instead of making them.
+        # Its say lines wait until the reply calls a function or ends, so the
+        # text of such a reply is never spoken. Guide answers in text: none wait.
+        hold_says = isinstance(getattr(self.provider, "actions_as_text", None), bool) and not self.cfg.guide
+        held: list[tuple[Command, float, float | None]] = []
+
+        def enqueue(p: Command, now: float, ls: float | None, headers_t: float | None) -> None:
+            nonlocal n_cmds, done_queued
+            n_cmds += 1
+            t = ActionTiming(
+                turn=turn,
+                index=n_cmds,
+                command=p.raw,
+                frame_t=obs_t,
+                request_t=request_t,
+                headers_t=headers_t,
+                line_start_t=ls if ls is not None else now,
+                line_done_t=now,
+            )
+            self.print(f"cmd {turn}.{n_cmds}  {p.raw}")
+            context = f"Task: {self.task}\nRecent: {'; '.join(self.confirmed[-4:])}"
+            plan = self._plan(p)
+            assessment = asyncio.create_task(self.gate.assess(p, frame, context, **plan))
+            assessments.append(assessment)
+            queue.put_nowait((p, t, assessment, plan))
+            if p.verb == "done":
+                done_queued = True
+
+        def headers() -> float | None:
+            pt = getattr(self.provider, "timing", None)
+            return _mono_to_session(self.clock, getattr(pt, "headers_at", None))
+
+        def release_held() -> None:
+            while held:
+                enqueue(*held.pop(0), headers())
 
         def handle(parsed: list, now: float, ls: float | None) -> None:
-            nonlocal n_cmds, done_queued
-            pt = getattr(self.provider, "timing", None)
-            headers_t = _mono_to_session(self.clock, getattr(pt, "headers_at", None))
+            nonlocal hold_says
+            headers_t = headers()
             for p in parsed:
                 if done_queued:
                     # `done` ends the turn: lines the model wrote after it never run.
@@ -1409,25 +1447,13 @@ class Brain:
                     self.feedback.append(f"rejected {p.raw!r}: {p.reason}")
                     self._log("rejected", raw=p.raw, reason=p.reason)
                     continue
-                n_cmds += 1
-                t = ActionTiming(
-                    turn=turn,
-                    index=n_cmds,
-                    command=p.raw,
-                    frame_t=obs_t,
-                    request_t=request_t,
-                    headers_t=headers_t,
-                    line_start_t=ls if ls is not None else now,
-                    line_done_t=now,
-                )
-                self.print(f"cmd {turn}.{n_cmds}  {p.raw}")
-                context = f"Task: {self.task}\nRecent: {'; '.join(self.confirmed[-4:])}"
-                plan = self._plan(p)
-                assessment = asyncio.create_task(self.gate.assess(p, frame, context, **plan))
-                assessments.append(assessment)
-                queue.put_nowait((p, t, assessment, plan))
-                if p.verb == "done":
-                    done_queued = True
+                if hold_says:
+                    if p.verb == "say":
+                        held.append((p, now, ls))
+                        continue
+                    hold_says = False  # the reply acts: its text was narration
+                    release_held()
+                enqueue(p, now, ls, headers_t)
 
         guard = StreamGuard()
         try:
@@ -1467,6 +1493,12 @@ class Brain:
                     self.feedback.append("Part of your reply was lost in transit; the lines after it did not run.")
                 else:
                     handle(parser.flush(), self.clock.now(), line_start)
+                if held and self._wrote_actions_as_text():
+                    # Text that wrote actions out (it may hold what the model
+                    # meant to type): not spoken. The run log keeps the reply.
+                    self.print(f"not spoken: {len(held)} line(s) the model wrote as text instead of acting")
+                    held.clear()
+                release_held()
             queue.put_nowait(None)
             await disp_task
         except (asyncio.CancelledError, Exception) as exc:
@@ -1510,7 +1542,7 @@ class Brain:
             reordered_chunks=guard.reordered,
             restarts=guard.restarts,
         )
-        if n_cmds == 0:
+        if n_cmds == 0 and not self._wrote_actions_as_text():
             self.feedback.append("Your last reply had no valid command lines. Reply with commands only.")
             if parser.prose:
                 self.print(f"model prose (ignored): {parser.prose[-1][:160]!r}")
@@ -1518,6 +1550,11 @@ class Brain:
         # fill in clocks, and the loop waits for the screen to react itself.
         # The dispatcher may have stopped after the provider's last chunk.
         return n_cmds, stopped or self.killswitch.stopped
+
+    def _wrote_actions_as_text(self) -> bool:
+        """The provider's last reply called no function and wrote its actions
+        out as text (Gemini computer use sets `actions_as_text`)."""
+        return getattr(self.provider, "actions_as_text", False) is True
 
     def _asked(self) -> bool:
         """This turn said something and did nothing else: no action, no wait,
@@ -1950,10 +1987,14 @@ class Brain:
                 result.status = "done"
                 result.summary = self._done_summary or " ".join(self.said[-2:]) or "answered"
                 break
-            if self._done_summary is None and self._asked() and getattr(self.provider, "actions_as_text", False):
+            talked_only = self._turn_verbs <= {"say", "note", "task"}
+            if not talked_only:
+                self._text_nudged = False  # it acted: a later text reply gets its own nudge
+            if self._done_summary is None and talked_only and not self.cfg.guide and self._wrote_actions_as_text():
                 # The model wrote its actions as text (command lines, "I will
                 # click ...") and called none of its functions: nothing ran,
-                # so this is neither a question to the user nor done.
+                # so this is neither a question to the user nor done. Its
+                # text was not spoken (_turn).
                 self._log("actions_as_text", turn=turn, nudged=self._text_nudged)
                 if self._text_nudged or turn >= self.cfg.max_turns:
                     self.print(f"stopping: {TEXT_INSTEAD_OF_ACTING}")
@@ -1962,7 +2003,7 @@ class Brain:
                     result.summary = "stopped: the model wrote its actions as text"
                     break
                 self._text_nudged = True
-                self.print("the model wrote actions as text: telling it once to act through its functions")
+                self.print("the model wrote actions as text: telling it to act through its functions")
                 self.feedback.append(ACT_THROUGH_FUNCTIONS)
                 continue
             if self._done_summary is None and self._asked():

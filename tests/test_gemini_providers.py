@@ -24,6 +24,7 @@ from freefall.providers.base import Frame, Message, Provider, ProviderError, Too
 from freefall.providers.gemini_computer_use import (
     DEFAULT_ENVIRONMENT,
     DEFAULT_MODEL as CU_DEFAULT_MODEL,
+    FUNCTIONS_ONLY_NOTE,
     GeminiComputerUseProvider,
     action_to_lines,
     build_payload,
@@ -400,7 +401,9 @@ def test_computer_use_stream_sse_and_request_shape():
     assert req.headers.get("x-goog-api-key") == "super-secret-token"
 
     body = json.loads(req.content)
-    assert body["systemInstruction"]["parts"][0]["text"] == "Act safely."
+    # Freefall's system prompt, then the note that a computer-use model acts
+    # only through its functions (text never runs).
+    assert body["systemInstruction"]["parts"][0]["text"] == "Act safely.\n\n" + FUNCTIONS_ONLY_NOTE
     assert body["tools"][0] == {
         "computerUse": {
             "environment": DEFAULT_ENVIRONMENT,
@@ -497,6 +500,7 @@ def test_build_payload_minimal():
     payload = build_payload([], [])
     assert payload["contents"][0]["role"] == "user"
     assert payload["tools"][0]["computerUse"]["environment"] == DEFAULT_ENVIRONMENT
+    assert payload["systemInstruction"] == {"parts": [{"text": FUNCTIONS_ONLY_NOTE}]}
 
 
 # ---------------------------------------------------------------------------

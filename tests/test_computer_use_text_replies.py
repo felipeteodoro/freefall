@@ -1,9 +1,11 @@
 """A Gemini computer-use model that writes its actions as text (Freefall
 command lines, or "I will click ...") and calls none of its functions runs
 nothing. Such a turn used to end the task as if the model had asked the user,
-which the app shows as finished. Now the model is told once to act through
-its functions, and a second such reply ends the task with an error. A real
-question or a final answer in text ends the run as before.
+which the app shows as finished, and its text was spoken. Now that text is
+not spoken, the model is told to act through its functions, and a second
+such reply before it acts ends the task with an error. A real question, a
+handover to the user or a final answer in text ends the run as before. The
+request also tells the model to act only through its functions.
 
 Offline: every model reply comes from an httpx MockTransport.
 """
@@ -76,7 +78,7 @@ def request_text(payload: dict) -> str:
     return "\n".join(p.get("text", "") for c in payload["contents"] for p in c["parts"])
 
 
-def make(max_turns: int = 4):
+def make(max_turns: int = 4, guide: bool = False):
     clock = SessionClock()
     ring = FrameRing()
     ring.push(Frame(b"\xff\xd8jpeg", 1280, 800, clock.now(), display=DISPLAY))
@@ -91,7 +93,7 @@ def make(max_turns: int = 4):
         gate=SafetyGate(decider),
         clock=clock,
         killswitch=ks,
-        config=BrainConfig(max_turns=max_turns, app_response_timeout_s=0.01),
+        config=BrainConfig(max_turns=max_turns, app_response_timeout_s=0.01, guide=guide),
         printer=lambda msg: None,
     )
     return brain, backend
@@ -108,10 +110,14 @@ def test_actions_written_as_text_get_one_nudge_then_the_task_fails():
     assert result.status == "error" and result.error == FAILED
     assert result.turns == 2 and len(sent) == 2
     assert backend.posted == []
-    # The second request told the model to act through its functions.
+    # The second request told the model to act through its functions, and
+    # not to "reply with commands only", which is what it imitated.
     assert "calling your computer-use functions" not in request_text(sent[0])
     assert "calling your computer-use functions" in request_text(sent[1])
-    # The typed text the model wrote out never becomes the task's summary.
+    assert "no valid command lines" not in request_text(sent[1])
+    # The text it wrote was never spoken, and the typed text it wrote out
+    # never becomes the task's summary.
+    assert brain.said == [] and [t.command for t in brain.timings] == []
     assert "whatsapp" not in result.summary.lower()
     assert failure_message(result) == f"Task failed: {FAILED}"
 
@@ -122,14 +128,39 @@ def test_after_the_nudge_the_model_acts_and_the_run_goes_on():
         result = asyncio.run(brain.run("open WhatsApp Web"))
     assert len(sent) == 3
     assert [e.kind for e in backend.posted][:3] == ["mouse_move", "mouse_down", "mouse_up"]
-    # The final answer in text ends the run as before.
+    # The final answer in text ends the run as before, and is spoken.
     assert result.status == "asked" and result.summary == "Opened WhatsApp Web."
+    assert brain.said == ["Opened WhatsApp Web."]
 
 
-def test_the_nudge_is_given_once_per_task():
+def test_a_turn_that_acts_resets_the_nudge():
     brain, backend = make(max_turns=6)
     with replies(
-        text("I will click the search box."), call("click_at", x=500, y=500), text("Now I'll type the address.")
+        text("I will click the search box."),
+        call("click_at", x=500, y=500),
+        text("Now I'll type the address."),
+        call("type_text_at", x=500, y=100, text="web.whatsapp.com", press_enter=True),
+        text("Opened WhatsApp Web."),
+    ) as sent:
+        result = asyncio.run(brain.run("open WhatsApp Web"))
+    # Each text reply came after a turn that acted, so each got its own
+    # nudge instead of failing the task.
+    assert len(sent) == 5
+    assert ["calling your computer-use functions" in request_text(p) for p in sent] == [
+        False,
+        True,
+        False,
+        True,
+        False,
+    ]
+    assert result.status == "asked" and result.summary == "Opened WhatsApp Web."
+    assert brain.said == ["Opened WhatsApp Web."]
+
+
+def test_two_text_replies_in_a_row_fail_even_after_an_earlier_action():
+    brain, _ = make(max_turns=6)
+    with replies(
+        call("click_at", x=500, y=500), text("I will type the address."), text("Let me type the address.")
     ) as sent:
         result = asyncio.run(brain.run("open WhatsApp Web"))
     assert result.status == "error" and result.error == FAILED
@@ -150,6 +181,49 @@ def test_a_question_in_text_still_hands_over_to_the_user():
         result = asyncio.run(brain.run("message my friend"))
     assert result.status == "asked" and result.turns == 1 and len(sent) == 1
     assert result.summary == "Which contact should I message, Ana or Bruno?"
+    assert brain.said == ["Which contact should I message, Ana or Bruno?"]
+
+
+@pytest.mark.parametrize(
+    "reply",
+    [
+        "I am waiting for you to scan the QR code.",
+        "Estou esperando você escanear o QR code.",
+        "Vou esperar você fazer login.",
+        "I will send the message once you confirm.",
+        "Vou enviar a mensagem quando você confirmar.",
+        "Waiting on you: please log in",
+        "Key points: the meeting is at 3pm",
+        "Sending failed: no internet connection",
+    ],
+)
+def test_a_handover_or_final_answer_in_text_ends_the_run_as_asked(reply):
+    brain, _ = make()
+    with replies(text(reply)) as sent:
+        result = asyncio.run(brain.run("open WhatsApp Web and send Ana the message"))
+    # The model holds back for the user, or has finished: never nudged to act.
+    assert result.status == "asked" and result.turns == 1 and len(sent) == 1
+    assert result.summary == reply and brain.said == [reply]
+
+
+def test_narration_with_a_function_call_is_spoken_before_the_action():
+    brain, backend = make()
+    with replies(text("I will click the search box.") + call("click_at", x=500, y=500), text("Done.")):
+        result = asyncio.run(brain.run("open WhatsApp Web"))
+    assert result.status == "asked"
+    assert [t.command for t in brain.timings][:2] == ['say "I will click the search box."', "click 640 400"]
+    assert brain.said[0] == "I will click the search box."
+
+
+def test_guide_answers_in_text_even_when_it_reads_like_commands():
+    # Guide never acts: text is how it answers, so nothing is held or nudged.
+    brain, backend = make(guide=True)
+    steps = '1. press cmd+space\n2. type "Terminal"\n3. press return'
+    with replies(text(steps)) as sent:
+        result = asyncio.run(brain.run("how do I open Terminal?"))
+    assert result.status == "done" and len(sent) == 1
+    assert brain.said == ["1. press cmd+space", '2. type "Terminal"', "3. press return"]
+    assert backend.posted == []
 
 
 # -------------------------------------------------------------- the provider
@@ -180,6 +254,16 @@ def test_provider_flags_only_a_reply_that_writes_actions_and_calls_nothing():
         assert provider.actions_as_text is False
 
 
+def test_the_request_tells_the_model_to_act_only_through_its_functions():
+    brain, _ = make()
+    with replies(text("Opened WhatsApp Web.")) as sent:
+        asyncio.run(brain.run("open WhatsApp Web"))
+    system = sent[0]["systemInstruction"]["parts"][0]["text"]
+    # After Freefall's prompt, which asks text models for command lines.
+    assert system.endswith(cu.FUNCTIONS_ONLY_NOTE)
+    assert system.index("Reply with command lines ONLY") < system.index(cu.FUNCTIONS_ONLY_NOTE)
+
+
 @pytest.mark.parametrize(
     "reply",
     [
@@ -194,9 +278,12 @@ def test_provider_flags_only_a_reply_that_writes_actions_and_calls_nothing():
         "Let me type the address in the search bar.",
         "Now I'll press Enter to load the page.",
         "I\u2019m typing the message now.",
-        "Clicking on Ana's chat.",
         "Vou clicar no contato da Ana.",
         "Agora vou digitar a mensagem.",
+        "Estou digitando a mensagem.",
+        # What a type line would type is not read as talk to the user.
+        'type "are you there?"\npress return',
+        "type \u201cOi, tudo bem com você?\u201d\npress return",
     ],
 )
 def test_text_that_writes_actions_is_recognised(reply):
@@ -218,6 +305,30 @@ def test_text_that_writes_actions_is_recognised(reply):
         'say "Which contact?"',
         'note "Ana has two chats"',
         "Press Enter to send the message.",
+        "Press Enter to send",
+        # Handovers and requests for confirmation, addressed to the user.
+        "I am waiting for you to scan the QR code.",
+        "Estou esperando você escanear o QR code.",
+        "I'll wait for you to log in.",
+        "Vou esperar você fazer login.",
+        "I will send the message once you confirm.",
+        "Vou enviar a mensagem quando você confirmar.",
+        "Waiting on you: please log in",
+        "wait for you to log in",
+        "Estou aguardando o login.",
+        "Aguardando sua confirmação.",
+        'type "Oi Ana"\npress return\nPlease confirm before I send it.',
+        # Final answers and explanations that start with a command word.
+        "Key points: the meeting is at 3pm",
+        "Scroll down to see more results",
+        "Sending failed: no internet connection",
+        "Hold on, the page is still loading",
+        "Copy the code and paste it here",
+        "press release: Apple announced new Macs",
+        "1. Press Command + Space\n2. Type Terminal\n3. Press Return",
+        # Waiting is not announced as an action.
+        "I'll wait for the page to load.",
+        "Vou aguardar a página carregar.",
     ],
 )
 def test_questions_and_final_answers_are_not_actions(reply):

@@ -20,9 +20,11 @@ Adapter conventions (all providers, including the OpenAI ones):
   each line once (`brain/stream_guard.py`). Plain `str` deltas are taken as
   they come.
 - An adapter whose model acts through function calls and whose text only
-  becomes `say` lines (Gemini computer use) sets `actions_as_text` True after
-  a reply that called nothing and wrote its actions out as text. The brain
-  tells the model once to act, then fails the task (`brain/loop.py`).
+  becomes `say` lines (Gemini computer use) has a bool `actions_as_text`,
+  set True after a reply that called nothing and wrote its actions out as
+  text. The brain holds such an adapter's `say` lines until the reply calls
+  a function or ends and never speaks a flagged reply; it tells the model to
+  act, and fails the task if the next reply is flagged too (`brain/loop.py`).
 """
 
 from __future__ import annotations

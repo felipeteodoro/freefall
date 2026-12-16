@@ -8,11 +8,13 @@ Freefall line commands as each action arrives.
 Unknown or unsupported actions (and blocked/unconfirmed safety decisions)
 become `say "..."` lines and are never silently dropped.
 
-Text the model writes also becomes `say` lines, and text never runs. A reply
-that calls no function and whose text writes actions out (Freefall command
-lines, "I will click ...") sets `actions_as_text`: the brain then tells the
-model once to act through its functions, and fails the task if it writes
-text again (brain/loop.py).
+Text the model writes also becomes `say` lines, and text never runs. The
+request tells the model so (FUNCTIONS_ONLY_NOTE, after Freefall's own system
+prompt, which asks text models for command lines). A reply that calls no
+function and whose text writes actions out (Freefall command lines, "I will
+click ...") sets `actions_as_text`: the brain does not speak that text, tells
+the model to act through its functions, and fails the task if the next reply
+writes text again instead of acting (brain/loop.py).
 """
 
 from __future__ import annotations
@@ -90,56 +92,92 @@ def format_say(text: str) -> str:
     return f"say {quote_arg(cleaned or 'action noted')}"
 
 
+# Sent after Freefall's own system prompt, which asks a text model to reply
+# with command lines: a computer-use model acts through its functions, and
+# text it writes is only shown to the user (see imitates_actions).
+FUNCTIONS_ONLY_NOTE = (
+    "You are a computer-use model. Act only by calling your computer-use functions; Freefall turns each "
+    "call into its command line. Where these instructions say to reply with command lines, call the "
+    "matching functions instead. Never write a command or an action as text: text never runs, it is only "
+    "shown to the user. Write text only to ask the user a question or, once the task is complete, to give "
+    "the final answer."
+)
+
+
 # Freefall lines that only talk to the user or keep notes. Written as text
 # they are a question or a final answer, not an action left undone.
 _TALK_VERBS = {"say", "done", "note", "task", "answer"}
+# Text that speaks to the user: a handover ("I am waiting for you to scan the
+# QR code", "Vou esperar você fazer login"), a request for confirmation ("I
+# will send it once you confirm") or an answer. A reply with any of it is never
+# taken for actions written as text. Quoted text (what a type line would type)
+# is left out before this is checked.
+_ADDRESSES_USER = re.compile(
+    r"\b(?:you|your|yours|você|voce|vocês|voces|seu|sua|seus|suas|please|por favor|"
+    r"confirm\w*|log(?:ged)?[ -]?in|logar|qr)\b",
+    re.I,
+)
 # Prose that announces an action instead of making it, in English and
 # Portuguese: "I will click Send", "Let me type the address", "I'm typing",
-# "Clicking on Ana's chat", "Vou clicar no contato".
+# "Vou clicar no contato". Waiting is left out: waiting is how a model hands
+# over to the user.
 _ANNOUNCES_ACTION = re.compile(
     r"\b(?:i(?:'ll| will| am going to|'m going to| am about to|'m about to)|let me|let's|now i'll|now i will)\s+"
     r"(?:now\s+|then\s+|first\s+|next\s+|go ahead and\s+)?"
     r"(?:double-click|right-click|click|tap|type|enter|press|hit|open|launch|scroll|select|choose|navigate|"
-    r"go to|search|drag|switch to|focus|send|fill|submit|close|wait)\b"
+    r"go to|search|drag|switch to|focus|send|fill|submit|close)\b"
     r"|\b(?:i'm|i am)\s+(?:now\s+)?"
     r"(?:clicking|tapping|typing|entering|pressing|hitting|opening|launching|scrolling|selecting|choosing|"
-    r"navigating|searching|dragging|switching|focusing|sending|filling|submitting|closing|waiting)\b"
-    r"|^(?:now\s+)?(?:clicking|tapping|typing|pressing|opening|launching|scrolling|selecting|navigating|"
-    r"searching|dragging|switching|sending|waiting)\b"
+    r"navigating|searching|dragging|switching|focusing|sending|filling|submitting|closing)\b"
     r"|\b(?:vou|irei|vamos|deixe-me|deixa eu)\s+(?:agora\s+|primeiro\s+|então\s+)?"
     r"(?:clicar|digitar|escrever|pressionar|apertar|teclar|abrir|rolar|selecionar|escolher|navegar|ir para|"
-    r"acessar|buscar|pesquisar|procurar|arrastar|enviar|mandar|tocar|fechar|preencher|esperar|aguardar)\b"
+    r"acessar|buscar|pesquisar|procurar|arrastar|enviar|mandar|tocar|fechar|preencher)\b"
     r"|\bestou\s+(?:agora\s+)?"
     r"(?:clicando|digitando|escrevendo|pressionando|abrindo|rolando|selecionando|navegando|acessando|"
-    r"pesquisando|enviando|esperando)\b"
-    r"|^(?:agora\s+)?(?:clicando|digitando|pressionando|abrindo|rolando|selecionando|navegando|pesquisando|"
-    r"enviando|acessando)\b",
-    re.I | re.M,
+    r"pesquisando|enviando)\b",
+    re.I,
 )
+_QUOTED = re.compile(r'"(?:[^"\\]|\\.)*"')
+# A rejected line with more words than this is a sentence, not a command
+# with a slip in it ("click 500", "scroll down").
+_MAX_SLIP_WORDS = 6
 
 
 def _writes_command(line: str) -> bool:
     """A text line that reads as a Freefall action line (`press return`,
-    `click 500`), as opposed to prose, a question or a `say`/`done` line."""
+    `click 500`), as opposed to prose, a how-to step, a question or a
+    `say`/`done` line."""
     parsed = parse_line(line)
     if parsed is None:
         return False
-    word = re.match(r"[A-Za-z_]+", parsed.raw)
-    verb = parsed.verb if isinstance(parsed, Command) else (word.group(0).lower() if word else "")
+    raw = parsed.raw.strip()
+    # Command lines are written in lower case. A capitalised line is a
+    # sentence or a step for the user to follow ("Press Enter to send",
+    # "1. Press Command + Space"), even when it parses.
+    if not raw[:1].islower():
+        return False
+    bare = _QUOTED.sub('""', raw)  # what a type or say line quotes is not read
+    first, _, rest = bare.partition(" ")
+    verb = parsed.verb if isinstance(parsed, Command) else first.lower()
     if VERB_ALIASES.get(verb, verb) in _TALK_VERBS:
         return False
-    # A capitalised sentence ("Press Enter to send the message.") tells the
-    # user what to do; a command line is not written that way.
-    raw = parsed.raw.rstrip()
-    return not (raw[:1].isupper() and raw.endswith((".", "!", "?")))
+    if isinstance(parsed, Command):
+        return True
+    # A rejected line counts only when it reads as a command with a slip in
+    # it: short, with no ':' or ',' after its first word ("press release:
+    # Apple announced ...", "hold on, the page is loading" are sentences).
+    return len(bare.split()) <= _MAX_SLIP_WORDS and not any(c in rest for c in ":,")
 
 
 def imitates_actions(text: str) -> bool:
     """True when the text of a reply that called no function writes actions
     out instead of making them: a line that reads as a Freefall action
     command, or (when it asks the user nothing) prose that announces an
-    action. A question to the user or a final answer is False."""
-    text = text.replace("\u2019", "'")
+    action. A question, a handover or anything else said to the user, and a
+    final answer, are False."""
+    text = text.replace("’", "'").replace("“", '"').replace("”", '"')
+    if _ADDRESSES_USER.search(_QUOTED.sub('""', text)):
+        return False
     if any(_writes_command(line) for line in text.splitlines()):
         return True
     return "?" not in text and _ANNOUNCES_ACTION.search(text) is not None
@@ -421,6 +459,7 @@ def build_payload(
 ) -> dict[str, Any]:
     """Build a `streamGenerateContent` request body with the `computerUse` tool."""
     system_parts = [m.content for m in messages if m.role == "system" and m.content]
+    system_parts.append(FUNCTIONS_ONLY_NOTE)
     contents: list[dict[str, Any]] = []
     for m in messages:
         if m.role == "system":
@@ -464,8 +503,7 @@ def build_payload(
         "tools": request_tools,
         "generationConfig": gen_cfg,
     }
-    if system_parts:
-        payload["systemInstruction"] = {"parts": [{"text": "\n\n".join(system_parts)}]}
+    payload["systemInstruction"] = {"parts": [{"text": "\n\n".join(system_parts)}]}
     return payload
 
 
