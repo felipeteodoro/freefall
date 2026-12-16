@@ -7,16 +7,23 @@ Freefall line commands as each action arrives.
 
 Unknown or unsupported actions (and blocked/unconfirmed safety decisions)
 become `say "..."` lines and are never silently dropped.
+
+Text the model writes also becomes `say` lines, and text never runs. A reply
+that calls no function and whose text writes actions out (Freefall command
+lines, "I will click ...") sets `actions_as_text`: the brain then tells the
+model once to act through its functions, and fails the task if it writes
+text again (brain/loop.py).
 """
 
 from __future__ import annotations
 
 import math
+import re
 import sys
 from typing import Any, AsyncIterator, Mapping, Sequence
 
 from ..act.keys import normalize_key
-from ..commands import MAX_TYPE_CHARS, MAX_WAIT_MS
+from ..commands import MAX_TYPE_CHARS, MAX_WAIT_MS, VERB_ALIASES, Command, parse_line
 from ._http import sse_json
 from .base import Frame, Message, ProviderError, StreamTiming, ToolSpec
 from .gemini import _drop_thinking_for_retry, default_thinking
@@ -81,6 +88,61 @@ def quote_arg(text: str) -> str:
 def format_say(text: str) -> str:
     cleaned = " ".join(text.strip().split())
     return f"say {quote_arg(cleaned or 'action noted')}"
+
+
+# Freefall lines that only talk to the user or keep notes. Written as text
+# they are a question or a final answer, not an action left undone.
+_TALK_VERBS = {"say", "done", "note", "task", "answer"}
+# Prose that announces an action instead of making it, in English and
+# Portuguese: "I will click Send", "Let me type the address", "I'm typing",
+# "Clicking on Ana's chat", "Vou clicar no contato".
+_ANNOUNCES_ACTION = re.compile(
+    r"\b(?:i(?:'ll| will| am going to|'m going to| am about to|'m about to)|let me|let's|now i'll|now i will)\s+"
+    r"(?:now\s+|then\s+|first\s+|next\s+|go ahead and\s+)?"
+    r"(?:double-click|right-click|click|tap|type|enter|press|hit|open|launch|scroll|select|choose|navigate|"
+    r"go to|search|drag|switch to|focus|send|fill|submit|close|wait)\b"
+    r"|\b(?:i'm|i am)\s+(?:now\s+)?"
+    r"(?:clicking|tapping|typing|entering|pressing|hitting|opening|launching|scrolling|selecting|choosing|"
+    r"navigating|searching|dragging|switching|focusing|sending|filling|submitting|closing|waiting)\b"
+    r"|^(?:now\s+)?(?:clicking|tapping|typing|pressing|opening|launching|scrolling|selecting|navigating|"
+    r"searching|dragging|switching|sending|waiting)\b"
+    r"|\b(?:vou|irei|vamos|deixe-me|deixa eu)\s+(?:agora\s+|primeiro\s+|então\s+)?"
+    r"(?:clicar|digitar|escrever|pressionar|apertar|teclar|abrir|rolar|selecionar|escolher|navegar|ir para|"
+    r"acessar|buscar|pesquisar|procurar|arrastar|enviar|mandar|tocar|fechar|preencher|esperar|aguardar)\b"
+    r"|\bestou\s+(?:agora\s+)?"
+    r"(?:clicando|digitando|escrevendo|pressionando|abrindo|rolando|selecionando|navegando|acessando|"
+    r"pesquisando|enviando|esperando)\b"
+    r"|^(?:agora\s+)?(?:clicando|digitando|pressionando|abrindo|rolando|selecionando|navegando|pesquisando|"
+    r"enviando|acessando)\b",
+    re.I | re.M,
+)
+
+
+def _writes_command(line: str) -> bool:
+    """A text line that reads as a Freefall action line (`press return`,
+    `click 500`), as opposed to prose, a question or a `say`/`done` line."""
+    parsed = parse_line(line)
+    if parsed is None:
+        return False
+    word = re.match(r"[A-Za-z_]+", parsed.raw)
+    verb = parsed.verb if isinstance(parsed, Command) else (word.group(0).lower() if word else "")
+    if VERB_ALIASES.get(verb, verb) in _TALK_VERBS:
+        return False
+    # A capitalised sentence ("Press Enter to send the message.") tells the
+    # user what to do; a command line is not written that way.
+    raw = parsed.raw.rstrip()
+    return not (raw[:1].isupper() and raw.endswith((".", "!", "?")))
+
+
+def imitates_actions(text: str) -> bool:
+    """True when the text of a reply that called no function writes actions
+    out instead of making them: a line that reads as a Freefall action
+    command, or (when it asks the user nothing) prose that announces an
+    action. A question to the user or a final answer is False."""
+    text = text.replace("\u2019", "'")
+    if any(_writes_command(line) for line in text.splitlines()):
+        return True
+    return "?" not in text and _ANNOUNCES_ACTION.search(text) is not None
 
 
 def denormalize_coord(value: int | float, size: int) -> int:
@@ -444,6 +506,9 @@ class GeminiComputerUseProvider:
             self.thinking_level = thinking_level
         self.require_confirmation_blocks = require_confirmation_blocks
         self.timing = StreamTiming()
+        # Set by each stream(): the reply called no function and its text
+        # wrote actions out (imitates_actions), so nothing it described ran.
+        self.actions_as_text = False
 
     async def stream(
         self,
@@ -462,6 +527,7 @@ class GeminiComputerUseProvider:
         headers = {"x-goog-api-key": self._key, "content-type": "application/json"}
 
         self.timing = StreamTiming()
+        self.actions_as_text = False
         payload = build_payload(
             messages,
             images,
@@ -475,16 +541,19 @@ class GeminiComputerUseProvider:
         retried = False
         while True:
             text_buffer: list[str] = []
+            text_lines: list[str] = []  # this attempt's text, one entry per say line
+            called = False  # this attempt made a function call
             yielded = False
 
-            # This attempt's buffer, bound here: each retry gets a new one.
-            def flush_text_buffer(buf: list[str] = text_buffer) -> str | None:
+            # This attempt's buffers, bound here: each retry gets new ones.
+            def flush_text_buffer(buf: list[str] = text_buffer, said: list[str] = text_lines) -> str | None:
                 if not buf:
                     return None
                 combined = "".join(buf).strip()
                 buf.clear()
                 if not combined:
                     return None
+                said.append(combined)
                 return format_say(combined) + "\n"
 
             try:
@@ -509,6 +578,7 @@ class GeminiComputerUseProvider:
                                 continue
                             fc = part.get("functionCall") or part.get("function_call")
                             if isinstance(fc, Mapping):
+                                called = True
                                 pending = flush_text_buffer()
                                 if pending is not None:
                                     self.timing.mark_token()
@@ -553,6 +623,7 @@ class GeminiComputerUseProvider:
                 self.timing.mark_token()
                 yielded = True
                 yield pending
+            self.actions_as_text = not called and imitates_actions("\n".join(text_lines))
             if retried and yielded:
                 self.thinking_level = None
             self.timing.mark_done()

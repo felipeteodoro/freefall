@@ -66,6 +66,15 @@ RETURN_KEYCODES = frozenset({0x0D}) if sys.platform == "win32" else frozenset({3
 # The sink saw a stop after its last await before posting the line: the
 # line was never sent (server/dispatch.py WireSink.execute).
 STOPPED_BEFORE_SEND = "stopped_before_send"
+# A computer-use model that wrote its actions as text and called none of its
+# functions (the provider's `actions_as_text`): nothing ran. It is told once
+# to act; the next such reply in the task ends the run with this error.
+TEXT_INSTEAD_OF_ACTING = "the model replied in text instead of acting"
+ACT_THROUGH_FUNCTIONS = (
+    "Your last reply wrote actions as text, and text never runs: nothing happened on screen. "
+    "Act by calling your computer-use functions (click, type, key presses, scroll, wait). "
+    "Write text only to ask the user a question or, once the task is complete, to give the final answer."
+)
 
 # Roles that keep keyboard focus once clicked or pressed (Return there
 # submits the field's form or does nothing; it presses no button).
@@ -345,6 +354,7 @@ class Brain:
         # right after an action: a video, a ticker, an animated ad.
         self._changing_areas: list[list[int]] = []
         self._repeat_blocked: list[str] = []  # display lines for the stuck result
+        self._text_nudged = False  # told to act through its functions (TEXT_INSTEAD_OF_ACTING), once per task
 
     # ------------------------------------------------------------------ utils
     def _log(self, type_: str, **fields) -> None:
@@ -1841,6 +1851,21 @@ class Brain:
                 result.status = "done"
                 result.summary = self._done_summary or " ".join(self.said[-2:]) or "answered"
                 break
+            if self._done_summary is None and self._asked() and getattr(self.provider, "actions_as_text", False):
+                # The model wrote its actions as text (command lines, "I will
+                # click ...") and called none of its functions: nothing ran,
+                # so this is neither a question to the user nor done.
+                self._log("actions_as_text", turn=turn, nudged=self._text_nudged)
+                if self._text_nudged or turn >= self.cfg.max_turns:
+                    self.print(f"stopping: {TEXT_INSTEAD_OF_ACTING}")
+                    result.status, result.error = "error", TEXT_INSTEAD_OF_ACTING
+                    # Never the text it wrote: that can hold what it meant to type.
+                    result.summary = "stopped: the model wrote its actions as text"
+                    break
+                self._text_nudged = True
+                self.print("the model wrote actions as text: telling it once to act through its functions")
+                self.feedback.append(ACT_THROUGH_FUNCTIONS)
+                continue
             if self._done_summary is None and self._asked():
                 # The model needs the user (the prompt says: use say). Another
                 # turn would only ask again on the same screen; the user

@@ -19,6 +19,10 @@ Adapter conventions (all providers, including the OpenAI ones):
   position in the reply and the attempt it belongs to. The brain then runs
   each line once (`brain/stream_guard.py`). Plain `str` deltas are taken as
   they come.
+- An adapter whose model acts through function calls and whose text only
+  becomes `say` lines (Gemini computer use) sets `actions_as_text` True after
+  a reply that called nothing and wrote its actions out as text. The brain
+  tells the model once to act, then fails the task (`brain/loop.py`).
 """
 
 from __future__ import annotations
