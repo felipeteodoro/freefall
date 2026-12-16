@@ -129,8 +129,39 @@ verificação TLS); #380, #277, #242, #84, #799 (dependências); #447 (script qu
 - **Problemas 2 e 5:** o `main` já tem uma trava contra passos repetidos (`loop.py`); nenhum PR resolve o caso da janela coberta.
 - **Problema 6:** nenhum PR trata a resposta em texto do Computer Use.
 
-## Próximos passos
+## Próximos passos (atualizado 16/12, 09:40)
 
-- Rodada 2: triar os 299 PRs restantes.
-- Corrigir no fork: problemas 2, 3, 5, 6 e 7.
-- Gerar um build do app numa pasta separada para o Felipe testar (sem substituir o app instalado).
+A rodada 3 estava pronta às 04:14, mas não rodou: a sessão do Claude Code ficou
+congelada das ~04:50 às 09:37 (provavelmente o Mac/app pausou com a tela apagada).
+O roteiro dela está guardado e pode ser relançado como está:
+
+1. **Problema 6 (Computer Use), v2:** aplicar os pontos do revisor. Não marcar
+   como ação frases que falam com o usuário ("estou esperando você..."), contar só
+   linhas que são comandos de verdade, e mandar ao modelo de Computer Use uma
+   instrução própria de "aja só por funções".
+2. **Problema 3 (confirmações), v2:**
+   - tipos Rust do protocolo;
+   - um contador separado para confirmações sem resposta;
+   - liberar o Return automático **só** em barra de endereço e campos de busca;
+     caixas de mensagem continuam pedindo;
+   - não mostrar URLs cruas no motivo de parada.
+3. **Microfone, follow-ups:**
+   - um teste que pega a linha exata do fix;
+   - interfaces multicanal com layout "Unknown";
+   - reconstrução do tap mais tolerante;
+   - uma nova tentativa quando o `engine.start()` falha na troca de perfil do Bluetooth.
+4. **Cérebro:**
+   - resposta cortada do Gemini (#770): descartar só a última linha incompleta,
+     em vez de encerrar a tarefa;
+   - restaurar o modo emprestado mesmo se a tarefa for cancelada antes de começar;
+   - tirar texto digitado do histórico de tarefas que não terminaram.
+5. **Problema 4 (contato errado):** antes de digitar e enviar num app de
+   mensagens, conferir que a conversa aberta é a do destinatário pedido.
+6. **Integrar os PRs aprovados na rodada 2:** #261, #629, #494, #438, #782, #665,
+   #653 e #690, mais o #495 se aplicar limpo.
+7. **Build do app** do `felipe/dev` numa pasta separada (`app/build/`), sem
+   substituir o `~/Applications/Freefall.app`. Como a assinatura é ad-hoc, o
+   macOS vai pedir de novo as permissões (Microfone, Gravação de Tela,
+   Acessibilidade, Monitoramento de Entrada). Alternativa: `FREEFALL_LOCAL_SIGN=1`,
+   que cria uma identidade local estável para as permissões sobreviverem a
+   rebuilds. Isso cria um keychain próprio, então fica a critério do Felipe.
