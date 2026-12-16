@@ -72,9 +72,10 @@ STOPPED_BEFORE_SEND = "stopped_before_send"
 # run with this error.
 TEXT_INSTEAD_OF_ACTING = "the model replied in text instead of acting"
 ACT_THROUGH_FUNCTIONS = (
-    "Your last reply wrote actions as text, and text never runs: nothing happened on screen. "
-    "Act by calling your computer-use functions (click, type, key presses, scroll, wait). "
-    "Write text only to ask the user a question or, once the task is complete, to give the final answer."
+    "Your last reply called none of your functions and wrote actions as text; text is never run as an action. "
+    "Check the screenshot for what is already done. If something is left to do, do it by calling your "
+    "computer-use functions (click, type, key presses, scroll, wait). Write text only to ask the user a "
+    "question or, once the task is complete, to give the final answer."
 )
 
 # Roles that keep keyboard focus once clicked or pressed (Return there
@@ -1345,6 +1346,11 @@ class Brain:
             draw=self.cfg.draw,
             draw_visible=self.cfg.draw_visible,
         )
+        note = getattr(self.provider, "planner_note", None)
+        if isinstance(note, str) and note and not self.cfg.guide:
+            # A computer-use model acts through its functions, not command
+            # lines (providers/gemini_computer_use.py). Guide never acts.
+            prompt = f"{prompt}\n\n{note}"
         messages = [Message("system", prompt), Message("user", context)]
         self.print(
             f"turn {turn}: frame #{frame.seq} age {1000 * (request_t - obs_t):.0f} ms, "
@@ -1498,7 +1504,12 @@ class Brain:
                     # meant to type): not spoken. The run log keeps the reply.
                     self.print(f"not spoken: {len(held)} line(s) the model wrote as text instead of acting")
                     held.clear()
-                release_held()
+            # Otherwise held lines go the way of the lines queued before them:
+            # a reply that broke off (started over differently) still speaks
+            # them, and a stop or an interruption skips them with the rest
+            # (_dispatch). A provider error cancels the dispatcher, and every
+            # queued line with it, so nothing is held back for that case.
+            release_held()
             queue.put_nowait(None)
             await disp_task
         except (asyncio.CancelledError, Exception) as exc:

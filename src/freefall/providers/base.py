@@ -25,6 +25,8 @@ Adapter conventions (all providers, including the OpenAI ones):
   text. The brain holds such an adapter's `say` lines until the reply calls
   a function or ends and never speaks a flagged reply; it tells the model to
   act, and fails the task if the next reply is flagged too (`brain/loop.py`).
+  An optional `planner_note` string is added after the brain's system prompt
+  when the provider plans a task, never in Guide.
 """
 
 from __future__ import annotations

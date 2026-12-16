@@ -4,8 +4,10 @@ nothing. Such a turn used to end the task as if the model had asked the user,
 which the app shows as finished, and its text was spoken. Now that text is
 not spoken, the model is told to act through its functions, and a second
 such reply before it acts ends the task with an error. A real question, a
-handover to the user or a final answer in text ends the run as before. The
-request also tells the model to act only through its functions.
+handover to the user or a final answer in text (also one that reads out
+someone else's message) ends the run as before. A planner request also tells
+the model to act only through its functions; Guide and the Live grounder do
+not get that note.
 
 Offline: every model reply comes from an httpx MockTransport.
 """
@@ -28,7 +30,8 @@ from freefall.clock import SessionClock
 from freefall.decide.fake import FakeDecider
 from freefall.providers import _http
 from freefall.providers import gemini_computer_use as cu
-from freefall.providers.base import Message
+from freefall.providers.base import Delta, Message
+from freefall.providers.fake import FakeProvider
 from freefall.safety.gate import SafetyGate
 from freefall.safety.killswitch import KillSwitch
 from freefall.server.session import failure_message
@@ -115,6 +118,11 @@ def test_actions_written_as_text_get_one_nudge_then_the_task_fails():
     assert "calling your computer-use functions" not in request_text(sent[0])
     assert "calling your computer-use functions" in request_text(sent[1])
     assert "no valid command lines" not in request_text(sent[1])
+    # It says the reply called no function, never that nothing happened on
+    # screen: an earlier turn may have sent something, which must not be
+    # sent again.
+    assert "called none of your functions" in request_text(sent[1])
+    assert "nothing happened" not in request_text(sent[1])
     # The text it wrote was never spoken, and the typed text it wrote out
     # never becomes the task's summary.
     assert brain.said == [] and [t.command for t in brain.timings] == []
@@ -206,6 +214,53 @@ def test_a_handover_or_final_answer_in_text_ends_the_run_as_asked(reply):
     assert result.summary == reply and brain.said == [reply]
 
 
+@pytest.mark.parametrize(
+    "answer",
+    [
+        'A última mensagem da Ana diz: "Vou buscar as crianças às 5".',
+        "A Ana escreveu: Vou mandar o documento amanhã.",
+        'Ana wrote: "I\'ll send the report tomorrow."',
+        "Vamos acessar o site amanhã, disse o Carlos.",
+    ],
+)
+def test_reading_out_a_message_is_an_answer(answer):
+    brain, _ = make()
+    with replies(text(answer)) as sent:
+        result = asyncio.run(brain.run("lê a última mensagem da Ana no WhatsApp"))
+    assert result.status == "asked" and len(sent) == 1
+    assert result.summary == answer and brain.said == [answer]
+
+
+def test_a_reply_read_out_after_sending_is_an_answer():
+    brain, backend = make()
+    reply = 'Mensagem enviada. A Ana respondeu: "vou mandar o documento amanhã"'
+    with replies(call("click_at", x=500, y=500), text(reply)) as sent:
+        result = asyncio.run(brain.run("manda oi pra Ana e me diz o que ela responder"))
+    assert len(sent) == 2 and [e.kind for e in backend.posted][:3] == ["mouse_move", "mouse_down", "mouse_up"]
+    assert result.status == "asked" and result.summary == reply and brain.said == [reply]
+
+
+def test_held_narration_is_spoken_when_the_reply_breaks_off():
+    class Restarting(FakeProvider):
+        actions_as_text = False  # holds its say lines like the computer-use provider
+
+        async def stream(self, messages, **kw):
+            self.calls.append({"messages": messages})
+            if len(self.calls) == 1:
+                yield Delta('say "Opening a new tab"\n', 0)
+                yield Delta("click 999 999\n", 0, attempt=1)  # a retry that chose another plan
+            else:
+                yield 'done "ok"\n'
+
+    brain, backend = make(max_turns=2)
+    brain.provider = Restarting()
+    asyncio.run(brain.run("open a new tab"))
+    # The turn stopped at the divergence, but what the model said before it
+    # was still said, as it would have been without the hold.
+    assert brain.said[0] == "Opening a new tab"
+    assert backend.posted == []
+
+
 def test_narration_with_a_function_call_is_spoken_before_the_action():
     brain, backend = make()
     with replies(text("I will click the search box.") + call("click_at", x=500, y=500), text("Done.")):
@@ -264,6 +319,27 @@ def test_the_request_tells_the_model_to_act_only_through_its_functions():
     assert system.index("Reply with command lines ONLY") < system.index(cu.FUNCTIONS_ONLY_NOTE)
 
 
+def test_guide_requests_do_not_tell_the_model_to_act():
+    brain, _ = make(guide=True)
+    with replies(text("Click the green Send button at the bottom right.")) as sent:
+        asyncio.run(brain.run("how do I send this?"))
+    assert cu.FUNCTIONS_ONLY_NOTE not in sent[0]["systemInstruction"]["parts"][0]["text"]
+
+
+def test_the_live_grounder_request_has_no_planner_note():
+    from freefall.live.resolve import ProviderGrounder
+
+    grounder = ProviderGrounder.__new__(ProviderGrounder)
+    grounder.provider = cu.GeminiComputerUseProvider(api_key="fixture")
+    grounder.calls = grounder.input_tokens = grounder.output_tokens = 0
+    frame = Frame(b"\xff\xd8jpeg", 1280, 800, 0.0, display=DISPLAY)
+    with replies(call("click_at", x=500, y=500)) as sent:
+        assert asyncio.run(grounder.locate("Send", frame)) == (640, 400)
+    assert sent[0]["systemInstruction"]["parts"][0]["text"] == (
+        "You are a GUI grounding model. Output one command line only."
+    )
+
+
 @pytest.mark.parametrize(
     "reply",
     [
@@ -272,7 +348,7 @@ def test_the_request_tells_the_model_to_act_only_through_its_functions():
         "1. click 500 300\n2. press return",
         "`press return`",
         "click 500",  # a command line with a slip in it
-        "Which contact?\nclick 300 400",  # a question that also writes a command
+        "```\npress cmd+t\npress return\n```",
         'press return\ndone "Opened the page"',
         "I will click the search box.",
         "Let me type the address in the search bar.",
@@ -329,6 +405,22 @@ def test_text_that_writes_actions_is_recognised(reply):
         # Waiting is not announced as an action.
         "I'll wait for the page to load.",
         "Vou aguardar a página carregar.",
+        # A question beside a command line: the user is asked.
+        "Which contact?\nclick 300 400",
+        # How-to steps or a list under a heading: an answer for the user.
+        "Here is the summary:\n- scroll down for more\n- click the link to open",
+        "Steps:\n1. Press Command + Space\n2. type Safari",
+        # Someone else's words, quoted or reported.
+        'A última mensagem da Ana diz: "Vou buscar as crianças às 5".',
+        "A Ana escreveu: Vou mandar o documento amanhã.",
+        'Ana wrote: "I\'ll send the report tomorrow."',
+        "Ana wrote: 'I'll send the report tomorrow.'",
+        "Ana said \u2018I\u2019ll send it tomorrow\u2019.",
+        "O Carlos disse \u00abvou abrir a loja às 9\u00bb.",
+        "Vamos acessar o site amanhã, disse o Carlos.",
+        'Mensagem enviada. A Ana respondeu: "vou mandar o documento amanhã"',
+        # Only a reply that starts by announcing an action counts.
+        "I opened the chat. Now I will close the dialog.",
     ],
 )
 def test_questions_and_final_answers_are_not_actions(reply):
