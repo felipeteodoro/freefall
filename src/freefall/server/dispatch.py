@@ -357,6 +357,14 @@ RECOVERY_HINTS = {
     "the user with say to bring it to the front, then look again: Drive mode alone does not bring it forward.",
 }
 MAX_RECOVERIES = 2  # refusals in a row before the task stops
+# The macOS client could not post input at all (`no_input_permission`):
+# macOS drops an app's clicks and keys without an error until the user turns
+# on Accessibility for it, so no other line can work. The task stops with
+# this as its reason, which the user reads as "Task stopped: ...".
+NO_INPUT_PERMISSION = (
+    "macOS is blocking Freefall's clicks and keys. Turn on Freefall in System Settings > "
+    "Privacy & Security > Accessibility, then ask again"
+)
 # Confirmations nobody answered that become planner feedback in one run
 # (Background mode). Counted apart from MAX_RECOVERIES and reset only by a
 # confirmation the user answered: the other lines of a block the planner
@@ -426,6 +434,8 @@ def line_name(cmd) -> str:
 def stop_reason(cmd, error, extra) -> str:
     """Why a refused or failed line stopped the task, as the user reads it
     ("Task stopped: ..."): a confirmation names the line that waited."""
+    if isinstance(error, str) and error.split(":")[0].strip() == "no_input_permission":
+        return NO_INPUT_PERMISSION
     if not error and extra.get("unanswered"):
         return f"{line_name(cmd)} waited for your OK and got no answer"
     if not error and extra.get("declined"):
