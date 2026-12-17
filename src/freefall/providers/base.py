@@ -30,13 +30,18 @@ Adapter conventions (all providers, including the OpenAI ones):
 - A reply that stopped before it ended (at `max_tokens`, or for any other
   reason than a normal stop) must not end like a complete one: yield its
   text, then raise `ReplyCutOff`, so its unfinished last line never runs.
-  Only the Gemini adapter does so for now; Anthropic (stop_reason
-  max_tokens), the OpenAI-compatible ones (finish_reason length) and
-  Responses (response.incomplete) are a follow-up.
+  The Gemini adapter does so for every stop that is not a normal one. An
+  adapter that only knows the output token limit was hit may instead set
+  `self.timing.truncated` and end the stream: the brain takes that as a
+  `ReplyCutOff` at the token limit. Anthropic (stop_reason max_tokens), the
+  OpenAI-compatible ones (finish_reason length) and Vercel do; Responses
+  (response.incomplete) is a follow-up.
 """
 
 from __future__ import annotations
 
+import math
+import re
 import time
 from dataclasses import dataclass, field
 from typing import AsyncIterator, Protocol, Sequence, runtime_checkable
@@ -76,10 +81,101 @@ class ProviderError(RuntimeError):
     configured keys and token shapes (`freefall.redact`) as a backstop;
     adapters should still never put a key in it."""
 
-    def __init__(self, *args: object) -> None:
+    def __init__(self, *args: object, status: int | None = None, retry_after: float | None = None) -> None:
         from ..redact import redact
 
         super().__init__(*(redact(a) if isinstance(a, str) else a for a in args))
+        # The HTTP status of the reply that failed, and its Retry-After in
+        # seconds, when there was one (blip_delay and next_step read them).
+        self.status = status
+        self.retry_after = retry_after
+
+
+# A model blip: the server was busy or failed, or the connection did. Planning
+# the same turn once more usually works (fix for "a single network error ends
+# the task"). Anything else (a refused key, a bad request, a missing model) is
+# not retried.
+BLIP_STATUS = frozenset({429, 500, 502, 503, 504})
+BLIP_WAIT_S = 1.0
+BLIP_MAX_WAIT_S = 5.0
+_HTTP_STATUS = re.compile(r"\bHTTP (\d{3})\b")
+
+
+def parse_retry_after(value: str | None) -> float | None:
+    """Retry-After in seconds (the delta form; an HTTP date is ignored)."""
+    try:
+        s = float((value or "").strip())
+    except ValueError:
+        return None
+    return s if s >= 0 and math.isfinite(s) else None
+
+
+def _chain(exc: BaseException):
+    seen: set[int] = set()
+    e: BaseException | None = exc
+    while e is not None and id(e) not in seen:
+        seen.add(id(e))
+        yield e
+        e = e.__cause__ or e.__context__
+
+
+def _status(e: BaseException) -> int | None:
+    status = getattr(e, "status", None) if isinstance(e, ProviderError) else None
+    if status is None and isinstance(e, ProviderError):
+        m = _HTTP_STATUS.search(str(e))  # adapters that raise "HTTP 503 from host: ..."
+        status = int(m.group(1)) if m else None
+    return status
+
+
+def _network(e: BaseException) -> bool:
+    # Timeouts (connect, read, write, pool), a refused or failed connection,
+    # and a stream the server dropped part way. Imported here: the safety
+    # gate imports this module, and the parity fixture generators import the
+    # gate with the standard library only.
+    import httpx
+
+    return isinstance(e, (httpx.TimeoutException, httpx.ConnectError, httpx.ReadError, httpx.RemoteProtocolError))
+
+
+def blip_delay(exc: BaseException) -> float | None:
+    """Seconds to wait before planning the turn once more, or None when the
+    failure is not a blip. Retry-After is honoured up to BLIP_MAX_WAIT_S."""
+    for e in _chain(exc):
+        if _status(e) in BLIP_STATUS:
+            wait = getattr(e, "retry_after", None)
+            return min(BLIP_MAX_WAIT_S, wait) if wait is not None else BLIP_WAIT_S
+        if _network(e):
+            return BLIP_WAIT_S
+    return None
+
+
+def next_step(exc: BaseException) -> str | None:
+    """What the user can do about a failed model call, in one sentence."""
+    for e in _chain(exc):
+        status = _status(e)
+        if status in (401, 403):
+            return "Re-enter the key in Settings > Models (or check the key variable for the command line)."
+        if status == 429:
+            return "Wait a minute or pick another model."
+        if status in BLIP_STATUS:
+            return "Try again in a minute or pick another model."
+        if _network(e):
+            return "Check your connection or proxy, then try again."
+    return None
+
+
+def unreadable_reply(exc: BaseException) -> bool:
+    """The model server ended the stream because it could not parse the
+    model's own reply (public #1060): Ollama runs its Qwen tool-call parser
+    over every reply, even with no tools sent, and a line that looks like
+    `<tool_call>` XML ends the stream with an error event such as "XML syntax
+    error on line 3: unexpected EOF" ("qwen tool call parsing failed" in its
+    log). The request itself was fine, so planning the turn once more can
+    work. Any other provider error is not this."""
+    if not isinstance(exc, ProviderError):
+        return False
+    text = str(exc).lower()
+    return "xml syntax error" in text or "tool call parsing failed" in text
 
 
 class ReplyCutOff(ProviderError):
@@ -90,7 +186,8 @@ class ReplyCutOff(ProviderError):
     lines it finished stand, and its last line may be unfinished. The
     planner loop drops that line, never runs it, and tells the model on its
     next turn. Any other caller sees a ProviderError, as for a failed call.
-    Only the Gemini adapter raises it for now (see the conventions above)."""
+    Only the Gemini adapter raises it; the brain raises it for the others'
+    `StreamTiming.truncated` (see the conventions above)."""
 
     def __init__(self, message: str, reason: str = "max_tokens") -> None:
         super().__init__(message)
@@ -107,6 +204,9 @@ class StreamTiming:
     done_at: float | None = None
     input_tokens: int | None = None
     output_tokens: int | None = None
+    # The reply stopped at the output token limit (max_tokens): its last
+    # line may be cut in the middle, so the loop does not run it.
+    truncated: bool = False
 
     def mark_headers(self) -> None:
         if self.headers_at is None:

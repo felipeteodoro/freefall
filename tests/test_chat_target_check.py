@@ -830,6 +830,9 @@ class Session:
     def validate_mode(self, mode):
         pass
 
+    def frame_hold(self, frame=None):
+        return None  # the client holds no frames
+
     async def label(self, value):
         pass
 

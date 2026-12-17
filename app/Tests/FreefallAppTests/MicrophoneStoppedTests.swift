@@ -30,14 +30,21 @@ final class SettlingEngine: MicEngine {
     func stop() { isRunning = false }
 }
 
+/// The app's real microphone streamer (the default `AppState` builds).
+@MainActor
+func streamer(_ state: AppState) throws -> MicStreamer {
+    try #require(state.mic as? MicStreamer)
+}
+
 /// Starts `state`'s microphone on an input that has not settled: it is
 /// running and waits for the input (its checks never run here).
 @MainActor
 func startSettling(_ state: AppState) throws {
-    state.mic.makeEngine = { SettlingEngine() }
-    state.mic.toMain = { $0() }
-    state.mic.later = { _, _ in }
-    try state.mic.start()
+    let mic = try streamer(state)
+    mic.makeEngine = { SettlingEngine() }
+    mic.toMain = { $0() }
+    mic.later = { _, _ in }
+    try mic.start()
 }
 
 /// A press in progress on a session that is never connected, recording
@@ -97,9 +104,10 @@ func pushToTalk(chunks: Int) -> (AppState, () -> [String]) {
 @Test func aReleaseWhileTheMicrophoneSettlesSendsNothing() throws {
     let (state, sent) = pushToTalk(chunks: 0)
     try startSettling(state)
-    #expect(state.mic.running && state.mic.waitingForInput)
+    let mic = try streamer(state)
+    #expect(mic.running && state.mic.waitingForInput)
     state.stopListening()
-    #expect(!state.listening && !state.mic.running)
+    #expect(!state.listening && !mic.running)
     #expect(sent().isEmpty)
     #expect(state.overlay.model.state == .error && state.overlay.model.labelText == "Microphone was not ready")
 }
@@ -115,4 +123,60 @@ func aReleaseAfterAudioOrWithAReadyMicrophoneEndsTheAudio(chunks: Int, waiting: 
     #expect(!state.listening)
     #expect(sent() == [EventType.inputAudioEnd])
     #expect(state.overlay.model.state == .thinking)
+}
+
+/// A microphone that opens and delivers only what the test emits.
+final class QuietMic: MicrophoneStreaming {
+    var onChunk: ((Data) -> Void)?
+    var onLevel: ((Double) -> Void)?
+    var deviceID: UInt32?
+    private(set) var stops = 0
+    func start() throws {}
+    func stop() { stops += 1 }
+}
+
+/// The audio watchdog's stop (no PCM for `micStopAfter` while the talk key
+/// is held) ends the press like a microphone that stopped by itself: the
+/// audio already sent is used, and a press that sent none sends no
+/// input.audio.end, so the brain's "No audio" does not replace the notice.
+@MainActor
+@Test(arguments: [0, 2])
+func aPressThatGoesSilentStopsAndEndsTheAudioOnlyAfterSome(chunks: Int) {
+    KeychainStore.service = "ai.freefall.mic-stopped-tests"
+    let suite = "ai.freefall.app.mic-stopped-tests"
+    let store = UserDefaults(suiteName: suite)!
+    store.removePersistentDomain(forName: suite)
+    let mic = QuietMic()
+    let state = AppState(store: store, mic: mic)
+    state.keyIsSaved = { _ in false }
+    state.chatgptSignIn = .chatgpt  // no `codex` process in tests
+    state.agentAccounts = [.codex: .signedIn, .claude: .missing, .antigravity: .missing]
+    state.speechModel = ""
+    state.provider = "OpenAI"
+    state.model = "gpt-6-luna"
+    state.captureMode = .screen
+    state.voiceOn = true
+    state.consent = Disclosure.Consent(accepted: Set(state.recipients(includeLive: false)))
+    state.startAudioWatch = { _ in { } }  // the test runs the check itself
+    state.readPermissions = { .init(screenRecording: true, accessibility: true, microphone: .allowed) }
+    state.recordReadiness = { _ in }
+    let session = ClientSession(config: SessionConfig())
+    var sent: [String] = []
+    session.connection.sentTap = { sent.append($0.type) }
+    state.session = session
+    state.status = .connected
+    var now: TimeInterval = 10
+    state.audioClock = { now }
+
+    state.startListening()
+    #expect(state.listening)
+    for _ in 0..<chunks { mic.onChunk?(Data(count: 1_920)) }
+    #expect(state.pressChunks == chunks)
+    now += AppState.micStopAfter + 0.5
+    state.checkMicrophoneAudio()
+    #expect(!state.listening && mic.stops == 1)
+    #expect(sent.filter { $0 == EventType.inputAudioEnd }.count == (chunks > 0 ? 1 : 0))
+    #expect(state.overlay.model.labelText == AppState.talkMicStopped)
+    state.stopListening()  // the key comes up later: nothing more is sent
+    #expect(sent.filter { $0 == EventType.inputAudioEnd }.count == (chunks > 0 ? 1 : 0))
 }

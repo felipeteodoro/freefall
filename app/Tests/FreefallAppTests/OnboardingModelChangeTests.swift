@@ -115,7 +115,7 @@ import Testing
     state.applyBrainSettings = {}
 
     state.chooseModel("OpenRouter")
-    #expect(state.model == BrainLaunch.provider(named: "OpenRouter").defaultModel)
+    #expect(state.model == ModelChoice.preselectedModel(provider: "OpenRouter"))  // none chosen there yet
     state.model = "example/fixture-vision"
     state.chooseModel("Demo")
     #expect(state.providerSpec == "fake:demo")
@@ -140,7 +140,7 @@ import Testing
     state.model = "   "
     state.chooseModel("OpenAI")
     state.chooseModel("Local")
-    #expect(state.model == BrainLaunch.provider(named: "Local").defaultModel)
+    #expect(state.model == ModelChoice.preselectedModel(provider: "Local"))
 }
 
 @MainActor

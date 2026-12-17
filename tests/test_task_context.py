@@ -148,6 +148,7 @@ def test_drive_lent_to_one_task_does_not_end_the_sessions_mode_when_consent_goes
     async def run():
         client = App(tmp_path)
         s = client.session
+        s.owner = True  # only the app that started the brain gets Drive (public #958)
         try:
             await s.create(
                 dict(mode="background", modes=["background", "drive"], drive_consent=True, target_app="FixtureApp")

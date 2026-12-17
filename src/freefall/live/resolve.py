@@ -18,6 +18,7 @@ import time
 from dataclasses import dataclass
 from typing import Any, Awaitable, Callable
 
+from ..capture.ring import FrameRing
 from ..commands import POINTER, Command, parse_line
 from ..elements import ElementStore, ElementTable
 from ..providers.base import Message
@@ -164,17 +165,20 @@ def match_ax(target: str, candidates: list[dict], threshold: float = 0.5) -> tup
     if not content and not roles:
         return None  # No candidate can score above zero. Other tiers may still understand the target.
     if ordinal is None:
+        # Equal matches: what sits in an open menu, popover, sheet or dialog
+        # wins (it is on top; the one behind may be covered), then the higher.
+        # At the same height, keep the first one in the client's order.
         selected = None
-        best_score, best_y = 0.0, 0
+        best_score, best_layer, best_y = 0.0, False, 0
         for c in candidates:
             y = c.get("y", 0)
-            # Scores cap at 1. Only a higher control could still win a tie.
-            # At the same height, keep the first one in the client's order.
-            if best_score == 1.0 and isinstance(y, (int, float)) and y >= best_y:
+            layer = bool(c.get("layer"))
+            # Scores cap at 1. Only a layered or higher control could still win a tie.
+            if best_score == 1.0 and isinstance(y, (int, float)) and (layer, -y) <= (best_layer, -best_y):
                 continue
             s = score_candidate(content, roles, c)
-            if s > best_score or (s == best_score and s > 0 and y < best_y):
-                selected, best_score, best_y = c, s, y
+            if s > best_score or (s == best_score and s > 0 and (layer, -y) > (best_layer, -best_y)):
+                selected, best_score, best_layer, best_y = c, s, layer, y
         if selected is None or best_score < threshold:
             return None
         return selected, best_score
@@ -276,9 +280,11 @@ class Resolver:
         max_choices: int = 40,
         *,
         elements: ElementStore | None = None,
+        ring: FrameRing | None = None,
     ):
         self.ax_query = ax_query
         self.elements = elements
+        self.ring = ring  # a changed frame wakes a pending AX retry
         self.grounder = grounder
         self.frame = frame
         self.chooser = chooser  # a Decider; None disables the choice tier
@@ -328,19 +334,33 @@ class Resolver:
             return None
         return usable[options.index(a.choice)] if a.choice in options else None
 
-    async def _wait_for_retry(self, target: str, previous: ElementTable | None, delay: float) -> None:
-        """A matching push wakes a fresh AX query; never act on the pushed coordinates."""
-        if self.elements is None:
+    async def _matching_table(self, target: str, previous: ElementTable | None) -> None:
+        while True:
+            previous = await self.elements.next_table(previous)
+            if match_ax(target, list(previous.elements.values())):
+                return
+
+    async def _wait_for_retry(self, target: str, previous: ElementTable | None, delay: float, seq: int) -> None:
+        """Wait up to `delay` for a reason to query AX again: a pushed table
+        that matches (never act on its coordinates) or a changed screen frame
+        after `seq` (public #71: the control usually appears with the frame,
+        so the retry runs then instead of at the end of a fixed delay)."""
+        waits = []
+        if self.elements is not None:
+            waits.append(self._matching_table(target, previous))
+        if self.ring is not None:
+            waits.append(self.ring.wait_for(lambda f: f.seq > seq and f.changed, timeout=delay))
+        if not waits:
             await asyncio.sleep(delay)
             return
+        tasks = [asyncio.ensure_future(w) for w in waits]
         try:
-            async with asyncio.timeout(delay):
-                while True:
-                    previous = await self.elements.next_table(previous)
-                    if match_ax(target, list(previous.elements.values())):
-                        return
-        except TimeoutError:
-            pass  # The table can be truncated or the client may not push one.
+            # The table can be truncated or the client may not push one: the delay still bounds the wait.
+            await asyncio.wait(tasks, timeout=delay, return_when=asyncio.FIRST_COMPLETED)
+        finally:
+            for t in tasks:
+                t.cancel()
+            await asyncio.gather(*tasks, return_exceptions=True)
 
     async def find(self, target: str, *, wait_s: float = 1.5) -> Found | None:
         """AX first (retrying briefly: the element may be about to appear),
@@ -356,6 +376,7 @@ class Resolver:
         while self.ax_query is not None:
             # A table can arrive while the client is answering ax.query.
             previous = self.elements.latest if self.elements is not None else None
+            seq = self.ring.seq if self.ring is not None else 0  # a frame during the query wakes the retry
             cands = await self.ax_query()
             if cands is None:  # client cannot answer AX queries
                 break
@@ -367,7 +388,7 @@ class Resolver:
             remaining = deadline - time.perf_counter()
             if remaining <= 0:
                 break
-            await self._wait_for_retry(target, previous, min(AX_POLL_S, remaining))
+            await self._wait_for_retry(target, previous, min(AX_POLL_S, remaining), seq)
         if cands and self.chooser is not None:
             c = await self._choose(target, cands)
             if c is not None:
