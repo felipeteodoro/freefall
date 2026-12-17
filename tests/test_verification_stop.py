@@ -21,13 +21,15 @@ async def during_check(early, score, stop):
                     return []
             return await super().decide(questions, **kwargs)
 
-    scripts = ["click 10 10\n", 'click 20 20\ndone "old"\n'] if early else ['click 10 10\ndone "old"\n']
+    # Not early: the click's reply gets a look first (test_verify_before_done.py),
+    # and step_done judges the done after it.
+    scripts = ["click 10 10\n", 'click 20 20\ndone "old"\n'] if early else ['click 10 10\ndone "old"\n', 'done "old"\n']
     scripts.append('say "Recheck?"\n')
     brain, provider, backend, _ = make(
         scripts,
         decider=Delayed({"risk": 0, "step_done": score}),
         dry_run=False,
-        max_turns=2,
+        max_turns=2 if early else 3,
         app_response_timeout_s=0.01,
     )
     provider.chunk = 1024

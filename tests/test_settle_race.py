@@ -42,8 +42,13 @@ async def frame(ws, seq, ts, color, captured=None):
 
 def click_then_done(monkeypatch):
     class Planner(FakeProvider):
+        turns = 0
+
         async def stream(self, *a, **kw):
-            for line in ("click 10 10", 'done "clicked"'):
+            # `click; done` gets one look first (brain/loop.py `_check_before_done`):
+            # the done after it ends the task.
+            Planner.turns += 1
+            for line in ("click 10 10", 'done "clicked"') if Planner.turns == 1 else ('done "clicked"',):
                 yield line + "\n"
 
     monkeypatch.setattr("freefall.server.session.get_provider", lambda *_: Planner())
@@ -80,9 +85,10 @@ def run_click(monkeypatch, before_ack, after_ack):
             await asyncio.sleep(0.05)
             for f in after_ack:
                 await frame(ws, *f)
-            done = (await until(ws, "computer.commands"))["cmds"][0]
-            assert done["line"] == 'done "clicked"'
-            await send(ws, "computer.command.results", results=[dict(cmd_id=done["cmd_id"], at=3.5, ok=True)])
+            for at in (3.5, 4.5):  # the done with the click, then the one after the look
+                done = (await until(ws, "computer.commands"))["cmds"][0]
+                assert done["line"] == 'done "clicked"'
+                await send(ws, "computer.command.results", results=[dict(cmd_id=done["cmd_id"], at=at, ok=True)])
             await until(ws, "task.updated", state="done")
             return time.monotonic() - acked
 
@@ -143,7 +149,9 @@ def click_then_done_brain(captured):
     """A brain whose `click; done` gets one changed frame while the click is
     in flight: it reaches the ring before the ack (session time earlier than
     the ack's), with `captured` on the client clock; the client posted the
-    click at 1.5 on that clock. Returns the run's result and the planner."""
+    click at 1.5 on that clock. That done waits for one look (brain/loop.py
+    `_check_before_done`), whose settle judges the click; the planner's next
+    done ends the task. Returns the run's result and the planner."""
     from test_brain import _live
 
     brain, provider, _, _ = _live(
@@ -170,13 +178,15 @@ def test_frame_captured_after_the_click_but_before_the_ack_is_a_change_for_done(
     # click beat the ack, so it is not after the ack on the session clock; on
     # the client clock (captured 1.6 vs posted 1.5, as _settle judges it) it is.
     result, provider = click_then_done_brain(captured=1.6)
-    assert result.status == "done" and result.summary == "submitted" and len(provider.calls) == 1
+    assert result.status == "done" and result.summary == "already submitted" and len(provider.calls) == 2, result
+    assert "No visible screen change" not in provider.calls[1]["messages"][1].content
 
 
 def test_frame_captured_at_the_clicks_own_time_is_a_change_for_done():
     # A coarse client clock can stamp the change with the post time itself.
     result, provider = click_then_done_brain(captured=1.5)
-    assert result.status == "done" and result.summary == "submitted" and len(provider.calls) == 1
+    assert result.status == "done" and result.summary == "already submitted" and len(provider.calls) == 2, result
+    assert "No visible screen change" not in provider.calls[1]["messages"][1].content
 
 
 def test_frame_captured_before_the_click_is_no_change_for_done():
@@ -224,7 +234,8 @@ def test_a_later_failed_command_does_not_hide_the_clicks_change():
     # (2.0). Before #263 the failed type's time replaced the click's, so this
     # frame did not count and the click was reported as no change.
     result, provider = click_then_failed_type_brain(captured=1.7, failed_at=2.0)
-    assert result.status == "done" and result.summary == "submitted" and len(provider.calls) == 1
+    assert result.status == "done" and result.summary == "already submitted" and len(provider.calls) == 2, result
+    assert "No visible screen change" not in provider.calls[1]["messages"][1].content
 
 
 def test_a_frame_captured_before_the_click_is_still_no_change_after_a_later_failure():

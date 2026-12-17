@@ -145,11 +145,12 @@ def test_the_turn_after_a_cut_off_reply_is_not_ended_by_the_early_done_check():
     turn and the Return runs."""
     brain, _, backend, _ = _live("", decider=FakeDecider({"risk": 0, "step_done": 0.85}))
     reply = 'click 640 760\ntype "chego as 10"\npress ret'
-    brain.provider = CutOffProvider([reply, 'press return\ndone "sent"\n'], [True, False])
+    # Its done, written with that Return, gets a look first (test_verify_before_done.py).
+    brain.provider = CutOffProvider([reply, 'press return\ndone "sent"\n', 'done "sent"\n'], [True, False, False])
     _screen_moves_after_each_action(brain)
     result = asyncio.run(brain.run("type chego as 10 in the notes box and press return"))
-    assert result.status == "done" and result.turns == 2 and result.summary == "sent"
-    assert ran(result) == ["click 640 760", 'type "chego as 10"', "press return", 'done "sent"']
+    assert result.status == "done" and result.turns == 3 and result.summary == "sent"
+    assert ran(result) == ["click 640 760", 'type "chego as 10"', "press return", 'done "sent"', 'done "sent"']
     assert sum(e.kind == "key_down" and e.key == "return" for e in backend.posted) == 1
     # A complete reply still gets the early check: the task ends without a second turn.
     brain, _, backend, _ = _live("", decider=FakeDecider({"risk": 0, "step_done": 0.85}))
