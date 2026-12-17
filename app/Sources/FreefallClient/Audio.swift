@@ -187,6 +187,32 @@ protocol MicEngine: AnyObject {
     func stop()
 }
 
+/// The microphone stream `AppState` drives. `MicStreamer` is the real one;
+/// tests substitute a fake that records calls and feeds synthetic PCM.
+public protocol MicrophoneStreaming: AnyObject {
+    var onChunk: ((Data) -> Void)? { get set }
+    var onLevel: ((Double) -> Void)? { get set }
+    var deviceID: UInt32? { get set }
+    /// Called on the main thread when the stream stops by itself while
+    /// recording (not for `stop()`). A stream that never does keeps the default.
+    var onError: ((Error) -> Void)? { get set }
+    /// True while the input is still settling and no audio can come yet
+    /// (a headset switching profiles); `stop()` ends the wait.
+    var waitingForInput: Bool { get }
+    func start() throws
+    func stop()
+}
+
+/// Defaults for a stream that never stops by itself and never waits for
+/// its input (the tests' fakes).
+extension MicrophoneStreaming {
+    public var onError: ((Error) -> Void)? {
+        get { nil }
+        set {}  // nothing would call it
+    }
+    public var waitingForInput: Bool { false }
+}
+
 extension AVAudioEngine: MicEngine {
     var micInput: MicInput { inputNode }
 
@@ -202,7 +228,7 @@ extension AVAudioEngine: MicEngine {
 /// Microphone -> 24 kHz mono PCM16 chunks. Starting it opens the mic (and may
 /// prompt for permission); nothing starts it until the user holds the talk key.
 /// Call `start` and `stop` on the main thread.
-public final class MicStreamer {
+public final class MicStreamer: MicrophoneStreaming {
     /// A new engine for every start and every rebuild. A reused engine keeps
     /// the input format it saw first; after a Bluetooth headset switches to
     /// its call profile (AirPods: 24 kHz) a tap in that old format raises an
@@ -627,5 +653,59 @@ public final class MicStreamer {
         guard !samples.isEmpty else { return }
         onLevel?(AudioLevel.level(samples))
         for c in chunks { onChunk?(c) }
+    }
+}
+
+/// Watches whether PCM is still arriving while capture is active. Pure and
+/// clock-injected so tests can drive stalls and recoveries without waiting.
+/// Any PCM counts, including silence: only missing callbacks are a stall.
+public struct MicrophoneAudioWatch: Equatable, Sendable {
+    public static let defaultTimeout: TimeInterval = 2.0
+    public let timeout: TimeInterval
+    private var startedAt: TimeInterval?
+    private var lastPCM: TimeInterval?
+    private var warned = false
+
+    public init(timeout: TimeInterval = Self.defaultTimeout) { self.timeout = timeout }
+
+    public var isActive: Bool { startedAt != nil }
+
+    public mutating func start(now: TimeInterval) {
+        startedAt = now
+        lastPCM = nil
+        warned = false
+    }
+
+    public mutating func stop() {
+        startedAt = nil
+        lastPCM = nil
+        warned = false
+    }
+
+    /// A PCM callback arrived. Returns true when this ends a stall that was
+    /// already warned about, so the caller can clear the warning once.
+    @discardableResult
+    public mutating func pcm(now: TimeInterval) -> Bool {
+        guard startedAt != nil else { return false }
+        lastPCM = now
+        let recovered = warned
+        warned = false
+        return recovered
+    }
+
+    /// While a warned stall goes on: seconds since the last PCM (or since
+    /// capture started). nil when there is no warned stall.
+    public func stalledFor(now: TimeInterval) -> TimeInterval? {
+        guard let start = startedAt, warned else { return nil }
+        return now - (lastPCM ?? start)
+    }
+
+    /// True once per stall, when no PCM arrived for `timeout` seconds since
+    /// capture started or the last callback.
+    public mutating func check(now: TimeInterval) -> Bool {
+        guard let start = startedAt, !warned else { return false }
+        guard now - (lastPCM ?? start) >= timeout else { return false }
+        warned = true
+        return true
     }
 }

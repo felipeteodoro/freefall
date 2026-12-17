@@ -781,15 +781,31 @@ def test_a_confirm_callback_that_fails_is_a_no(monkeypatch):
 @pytest.mark.parametrize(
     "line, el, held, floor",
     [
-        # Return: a single-line input outside a web page only.
-        ("press return", dict(role="AXTextField", title="Search"), (), ""),
+        # Return: a single-line input outside a web page only. In the element
+        # table (no `web`), a real search field or an address bar only: a
+        # name is no proof (the Mac client reports search fields as
+        # AXSearchField).
+        ("press return", dict(role="AXTextField", title="Search"), (), 'textfield "Search"'),
+        ("press return", dict(role="AXTextField", title="Search", web=False), (), ""),
         ("press return", dict(role="AXComboBox", title="Address and search bar", web=False), (), ""),
         ("press return", dict(role="AXTextArea", title="Type a message"), (), 'textarea "Type a message"'),
         ("press return", dict(role="AXTextField", title="Type a message", web=True), (), 'textfield "Type a message"'),
         ("press return", dict(role="AXSearchField", title="Search", web=True), (), 'searchfield "Search"'),
         ("press return", dict(role="AXSearchField", title="Search", web=False), (), ""),
         ("press return", dict(role="AXSearchField", title="Search"), (), ""),  # an element-table target
-        ("press return", dict(role="field", title="Name"), (), ""),  # a Rust client's text field
+        # An element-table field (no `web`) may be a form or chat field: only a
+        # search or address field takes the score (upstream dev #353).
+        ("press return", dict(role="field", title="Name"), (), 'field "Name"'),  # a Rust client's text field
+        ("press return", dict(role="AXTextField", title="Search notes"), (), 'textfield "Search notes"'),
+        (
+            "press return",
+            dict(role="AXTextField", title="Pesquisar ou começar uma nova conversa"),
+            (),
+            'textfield "Pesquisar ou começar uma nova conversa"',
+        ),
+        ("press return", dict(role="AXTextField", title="Name", web=False), (), ""),  # outside any page
+        # Plain Return in a text area of a known editor app starts a new line (upstream).
+        ("press return", dict(role="AXTextArea", title="Notes"), (), 'textarea "Notes"'),  # app unknown
         ("press return", dict(role="document", title="Notes"), (), 'document "Notes"'),
         ("press return", dict(role="AXButton", title="Continue"), (), 'button "Continue"'),
         ("hold return", dict(role="AXTextArea", title="Message"), (), 'textarea "Message"'),
@@ -837,7 +853,7 @@ def test_return_into_a_text_area_asks_at_any_score(monkeypatch):
     compose = dict(role="AXTextArea", title="Type a message")
     v = asyncio.run(gate.assess(parse_line("press return"), None, "Task: send Bob oi", targets=[compose]))
     assert (v.action, v.reason) == ("confirm", 'the focused element is textarea "Type a message", as the app names it')
-    field = dict(role="AXTextField", title="Search")
+    field = dict(role="AXSearchField", title="Search")
     assert (
         asyncio.run(gate.assess(parse_line("press return"), None, "Task: find kites", targets=[field])).action
         == "allow"
