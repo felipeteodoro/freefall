@@ -114,6 +114,43 @@ def test_background_focus_refusal_reaches_the_planner_with_its_reason(monkeypatc
     assert RECOVERY_HINTS["background_focus"] in feedback and "Drive mode" in feedback
 
 
+def test_a_covered_point_reaches_the_planner_with_its_reason(monkeypatch):
+    # Felipe's test: Brave sat behind the Claude window, the planner aimed at
+    # Excalidraw's toolbar the screenshot did not show, and every click and
+    # drag came back ok with nothing drawn. The macOS client now refuses a
+    # pointer line whose point is not on the app's window in front there
+    # (`off_target_point`, before it posts anything). The next prompt names
+    # the point and the window in front, the rest of that turn never goes
+    # out, and the task goes on.
+    as_brain_host(monkeypatch, "macos")
+    seen = []
+    planner(monkeypatch, [["click 67 7", "drag 38 50 89 50"], ['done "asked the user to bring Brave forward"']], seen)
+    refusal = (
+        'off_target_point: point (67, 7) is covered by "Claude", with "Brave Browser" behind it; nothing was sent. '
+        'Bring "Brave Browser" to the front or switch to Drive mode'
+    )
+
+    async def run():
+        async with client("background", platform="macos") as (ws, s):
+            s.cfg.provider = "openrouter:test/planner"
+            await send(ws, "input.text.append", text="draw a flow in Excalidraw")
+            first = (await until(ws, "computer.commands"))["cmds"][0]
+            assert first["line"] == "click 67 7"
+            await refuse(ws, first, refusal)
+            last = (await until(ws, "computer.commands"))["cmds"][0]
+            assert last["line"] == 'done "asked the user to bring Brave forward"'  # the drag never went out
+            await ack(ws, last)
+            await until(ws, "task.updated", state="done")
+            assert not s.stopped
+
+    asyncio.run(run())
+    assert len(seen) == 2
+    feedback = seen[1][1]
+    assert f"click 67 7 failed: {refusal}" in feedback
+    assert "click 67 7 did not run (off_target_point)" in feedback
+    assert RECOVERY_HINTS["off_target_point"] in feedback and "Drive mode" in feedback
+
+
 @pytest.mark.parametrize(
     ("first", "sent"),
     [
@@ -173,6 +210,8 @@ def test_refusals_in_a_row_are_capped(monkeypatch):
     [
         ("drive", "no_target_app"),  # the real pointer and keyboard: fail closed
         ("drive", "background_focus: focusing would steal the foreground"),  # never recovered in Drive
+        ("drive", 'off_target_point: point (1, 1) is not on a "X" window; nothing was sent'),
+        ("background", "off_target_window: blocked by another app's window"),  # a Windows client may have posted part
         ("background", "target_changed"),  # held input was released: not something to retry blindly
         ("background", "something new"),
     ],
@@ -203,6 +242,11 @@ def test_recoverable_table_and_prompts():
         == (RECOVERY_HINTS["background_focus"])
     )
     assert recoverable("background_focus: x", "drive") is None  # never in Drive: fail closed
+    assert (
+        recoverable('off_target_point: point (1, 2) is covered by "A"', "background")
+        == (RECOVERY_HINTS["off_target_point"])
+    )
+    assert recoverable("off_target_point: x", "drive") is None
     for mode in ("drive", "guide"):
         assert recoverable("no_target_app", mode) is None
     for error in ("stale_target", "open_failed", "", None, "deny"):

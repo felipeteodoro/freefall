@@ -49,6 +49,8 @@ public struct ExecOutcome: Sendable {
 /// * dry-run: plans OS events, posts nothing.
 /// * background: AX first (press, focus, insert text, confirm), else
 ///   `CGEventPostToPid` to the target app; the real pointer never moves.
+///   Pointer events are posted only at points where that app's window is
+///   in front (`BackgroundHit`), else `off_target_point` and nothing is sent.
 /// * drive: real `CGEventPost` to the HID stream (moves the pointer).
 ///
 /// Tracks held keys and buttons and releases them on stop, NACK or crash.
@@ -132,6 +134,108 @@ public final class Executor {
         return ("off_target_window: blocked by another app's window", name.map { "Blocked by \($0)" } ?? "Blocked by another window")
     }
 
+    // MARK: - Background pointer check
+
+    /// Background mode: every on-screen window, front to back, for the check
+    /// before pid-posted pointer events. Replaceable in tests.
+    public var screenWindows: () -> [ScreenWindow] = {
+        let info = CGWindowListCopyWindowInfo([.optionOnScreenOnly, .excludeDesktopElements], kCGNullWindowID) as? [[String: Any]]
+        return Executor.screenWindows(info ?? [])
+    }
+    /// A running app's pid by name or bundle id. Replaceable in tests.
+    public var appPID: (String) -> pid_t? = { Apps.find($0)?.processIdentifier }
+    /// A running app's name, for refusals. Replaceable in tests.
+    public var appName: (pid_t) -> String? = { NSRunningApplication(processIdentifier: $0)?.localizedName }
+    /// Refusals may name the app in front of the target. Off in Private
+    /// mode, where the brain never hears of other apps (`reportedFrontmost`).
+    public var namesOtherApps = true
+
+    /// CGWindowListCopyWindowInfo rows (front to back) as `ScreenWindow`s.
+    static func screenWindows(_ info: [[String: Any]]) -> [ScreenWindow] {
+        info.compactMap { w in
+            guard let pid = (w[kCGWindowOwnerPID as String] as? NSNumber)?.int32Value,
+                  let b = w[kCGWindowBounds as String] as? [String: CGFloat] else { return nil }
+            return ScreenWindow(pid: pid, layer: (w[kCGWindowLayer as String] as? NSNumber)?.intValue ?? 0,
+                                x: Double(b["X"] ?? 0), y: Double(b["Y"] ?? 0), w: Double(b["Width"] ?? 0), h: Double(b["Height"] ?? 0),
+                                alpha: (w[kCGWindowAlpha as String] as? NSNumber)?.doubleValue ?? 1,
+                                owner: w[kCGWindowOwnerName as String] as? String)
+        }
+    }
+
+    /// Where a pointer command acts, as the frame pixel the line named and
+    /// the global point: click, double, scroll and move at theirs, a drag at
+    /// its start and its end (the steps between are not checked).
+    static func pointerPoints(_ cmd: Command, mapping m: Mapping) -> [(shot: (x: Int, y: Int), at: CGPoint)] {
+        func at(_ x: Int, _ y: Int) -> (shot: (x: Int, y: Int), at: CGPoint) {
+            let g = m.toGlobal(Double(x), Double(y))
+            return ((x, y), CGPoint(x: g.x, y: g.y))
+        }
+        switch cmd {
+        case .click(let x, let y, _, _), .double(let x, let y), .scroll(let x, let y, _, _), .move(let x, let y):
+            return [at(x, y)]
+        case .drag(let x1, let y1, let x2, let y2):
+            return [at(x1, y1), at(x2, y2)]
+        default:
+            return []
+        }
+    }
+
+    /// The app Background mode works in without a target app: the one keys
+    /// go to, last opened or clicked in.
+    var workingPID: pid_t? {
+        if let path = pendingOpenPath { return runningPID(path) }
+        return lastPID
+    }
+
+    /// An app name fit for an error line: printable, no quotes or
+    /// backslashes, at most 40 characters; nil when nothing is left.
+    static func cleanName(_ name: String?) -> String? {
+        guard let name else { return nil }
+        let clean = String(String.UnicodeScalarView(name.unicodeScalars.filter {
+            !CharacterSet.controlCharacters.contains($0) && $0 != "\"" && $0 != "\\"
+        })).trimmingCharacters(in: .whitespaces)
+        guard !clean.isEmpty else { return nil }
+        return clean.count > 40 ? String(clean.prefix(39)) + "…" : clean
+    }
+
+    /// The `off_target_point` error for the brain (nothing was posted),
+    /// plus a note for the user. `shot`: the point in frame pixels, as the
+    /// line wrote it. The app in front is named to the brain only when
+    /// `nameOthers` (not in Private mode); the local note always names it.
+    static func offTargetPoint(_ hit: PointHit, shot: (x: Int, y: Int), app: String?, nameOthers: Bool)
+        -> (error: String, localNote: String?)
+    {
+        let at = "point (\(shot.x), \(shot.y))"
+        let target = cleanName(app).map { "\"\($0)\"" } ?? "the target app"
+        func front(_ w: ScreenWindow) -> (brain: String?, note: String) {
+            let name = cleanName(w.owner)
+            return (nameOthers ? name.map { "\"\($0)\"" } : nil, name.map { "Blocked by \($0)" } ?? "Blocked by another window")
+        }
+        switch hit {
+        case .covered(let w):
+            let f = front(w)
+            return ("off_target_point: \(at) is covered by \(f.brain ?? "another app's window"), with \(target) behind it; "
+                + "nothing was sent. Bring \(target) to the front or switch to Drive mode", f.note)
+        case .otherApp(let w):
+            let f = front(w)
+            return ("off_target_point: \(at) is \(f.brain.map { "on \($0), " } ?? "")not on a \(target) window; nothing was sent",
+                    f.note)
+        case .noWindow, .target:
+            return ("off_target_point: \(at) is not on a \(target) window; nothing was sent", nil)
+        }
+    }
+
+    /// The refusal outcome for `hit`, naming the app from the window list
+    /// (else the running app).
+    func offTargetPoint(_ hit: PointHit, shot: (x: Int, y: Int), pid: pid_t, windows: [ScreenWindow],
+                        planned: [OSEvent], cursor: CGPoint?) -> ExecOutcome {
+        let name = windows.first(where: { $0.pid == pid && $0.owner?.isEmpty == false })?.owner ?? appName(pid)
+        let msg = Self.offTargetPoint(hit, shot: shot, app: name, nameOthers: namesOtherApps)
+        var out = ExecOutcome(ok: false, error: msg.error, via: "none", planned: planned, cursor: cursor)
+        out.localNote = msg.localNote
+        return out
+    }
+
     /// The real pointer (Quartz points), where a press without a point lands.
     public var pointerLocation: () -> (x: Double, y: Double) = {
         let p = CGEvent(source: nil)?.location ?? .zero
@@ -171,7 +275,7 @@ public final class Executor {
 
     public func targetPID(at point: CGPoint?) -> pid_t? {
         if let name = targetApp {
-            return Apps.find(name)?.processIdentifier
+            return appPID(name)
         }
         if let p = point, let pid = Apps.pidAt(p, excluding: [ownPID]) { return pid }
         if let path = pendingOpenPath { return runningPID(path) }
@@ -246,7 +350,7 @@ public final class Executor {
             }
             return ExecOutcome(ok: true, via: planned.isEmpty ? "noop" : "hid-events", postedAt: t, planned: planned, cursor: cursor)
         case .background:
-            return background(cmd, planned: planned, planHeld: planHeld, cursor: cursor, selection: selection)
+            return background(cmd, planned: planned, planHeld: planHeld, cursor: cursor, selection: selection, mapping: mapping)
         }
     }
 
@@ -277,7 +381,8 @@ public final class Executor {
         }
     }
 
-    func background(_ cmd: Command, planned: [OSEvent], planHeld: HeldState, cursor: CGPoint?, selection: SelectedAll?) -> ExecOutcome {
+    func background(_ cmd: Command, planned: [OSEvent], planHeld: HeldState, cursor: CGPoint?, selection: SelectedAll?,
+                    mapping: Mapping? = nil) -> ExecOutcome {
         func fail(_ why: String) -> ExecOutcome { ExecOutcome(ok: false, error: why, via: "none", planned: planned, cursor: cursor) }
 
         switch cmd {
@@ -294,11 +399,40 @@ public final class Executor {
             break
         }
 
-        guard let pid = targetPID(at: cursor) else { return fail("no_target_app") }
+        // Pointer lines (click, double, drag, scroll, move) look at what is
+        // on screen at their points: one window list per line.
+        let points = mapping.map { Self.pointerPoints(cmd, mapping: $0) } ?? []
+        let windows = points.isEmpty ? [] : screenWindows()
+        let pid: pid_t
+        if targetApp == nil, let first = points.first {
+            // No target app: the app keys go to keeps the pointer while its
+            // window is in front at the point; a point on another app's
+            // window where it has none goes to that app, as before. Where
+            // its window is covered by another app's, the line is refused
+            // before any AX action: the model may mean the app it sees or
+            // the one hidden there, and either guess acts on the wrong app.
+            let working = workingPID
+            let hit = BackgroundHit.check(windows, x: first.at.x, y: first.at.y, target: working, own: ownPID)
+            switch (hit, working) {
+            case (.target, let w?):
+                pid = w
+            case (.covered, let w?):
+                return offTargetPoint(hit, shot: first.shot, pid: w, windows: windows, planned: planned, cursor: cursor)
+            case (.otherApp(let front), _):
+                pid = front.pid
+            default:  // no app window there: the app keys go to, refused below unless AX acts
+                guard let p = targetPID(at: nil) else { return fail("no_target_app") }
+                pid = p
+            }
+        } else {
+            guard let p = targetPID(at: cursor) else { return fail("no_target_app") }
+            pid = p
+        }
         if !held.isEmpty && lastPID != pid {
             releaseAll()
             return fail("target_changed")
         }
+        let keyTarget = (lastPID, pendingOpenPath)  // kept when the line is refused below
         lastPID = pid
         pendingOpenPath = nil
         if let selection, case .type(let text) = cmd {
@@ -330,7 +464,16 @@ public final class Executor {
             break
         }
 
-        // Fallback: events to the process; the real pointer stays put.
+        // Fallback: events to the process; the real pointer stays put. Each
+        // point must be on the app's window in front there, else nothing is
+        // posted (a drag that would start or end on another window included).
+        for p in points {
+            let hit = BackgroundHit.check(windows, x: p.at.x, y: p.at.y, target: pid, own: ownPID)
+            if hit != .target {
+                (lastPID, pendingOpenPath) = keyTarget
+                return offTargetPoint(hit, shot: p.shot, pid: pid, windows: windows, planned: planned, cursor: cursor)
+            }
+        }
         let t = clock.now()
         do {
             try postAll(planned, to: .process(pid))
