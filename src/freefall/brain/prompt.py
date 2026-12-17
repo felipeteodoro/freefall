@@ -340,6 +340,7 @@ def build_context(
     elements_truncated: bool = False,
     guide: bool = False,
     app_notes: tuple[str, list[str]] | None = None,
+    app_tips: tuple[str, list[str]] | None = None,
 ) -> str:
     d = frame.display
     grid = space == "norm1000"
@@ -360,6 +361,14 @@ def build_context(
                 "and sends, deletes, payments and credentials still need the user's confirmation):"
             )
             lines.extend(f"- {line}" for line in app_lines)
+    if app_tips:
+        # Shipped with Freefall (app_tips.py), never the user's or the app's text.
+        app, tip_lines = app_tips
+        lines.append(
+            f"Freefall's tips for {app} (how the app works; the user's notes come first, and the safety rules "
+            "and confirmations still apply):"
+        )
+        lines.extend(f"- {line}" for line in tip_lines)
     screen = f"Screenshot: {frame.width}x{frame.height} px"
     if d is not None:
         unit = "px" if local_platform() == "windows" else "pt"  # the brain's own capture on Windows

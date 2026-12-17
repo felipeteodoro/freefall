@@ -20,6 +20,7 @@ from ..act.events import HeldState, OSEvent
 from ..act.executor import ExecResult
 from ..act.keys import MODIFIERS
 from ..act.mapping import Mapping
+from ..app_tips import tips_for
 from ..clock import ActionTiming, SessionClock
 from .. import draw
 from ..commands import (
@@ -1817,6 +1818,12 @@ class Brain:
             elements_truncated=bool(table and table.truncated),
             guide=self.cfg.guide,
             app_notes=self.app_notes.for_app(self._turn_app) if self.app_notes else None,
+            app_tips=tips_for(
+                self._turn_app,
+                said=[self.task, *self.transcript[-5:]],
+                opened=self._opens,
+                platform=self.cfg.platform,
+            ),
         )
         context = build_context(**parts)
         # Private hints (the user's memory) and per-app notes reach the model but never the run log.
