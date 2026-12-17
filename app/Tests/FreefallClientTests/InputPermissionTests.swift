@@ -39,6 +39,18 @@ import Testing
         }
     }
 
+    /// The shipped app's executors get a real poster, and with it the real check
+    /// (the macOS answer on this machine, whatever it is). Nothing is posted.
+    @Test func theRealPosterAsksMacOS() {
+        for mode: InputMode in [.drive, .background] {
+            let e = Executor(mode: mode)
+            #expect(e.poster is CGEventPoster && e.canPostInput() == CGEventPoster.canPost, "\(mode)")
+        }
+        for mode: InputMode in [.dryRun, .guide] {
+            #expect(Executor(mode: mode).poster is RecordingPoster, "\(mode)")
+        }
+    }
+
     @Test func driveRefusesInputMacOSWouldDrop() {
         let poster = RecordingPoster()
         let e = Executor(mode: .drive, poster: poster)
@@ -55,7 +67,7 @@ import Testing
         }
     }
 
-    @Test func backgroundRefusesBeforeAXOrAnyTargetCheck() {
+    @Test func backgroundRefusesBeforeAX() {
         let poster = RecordingPoster()
         var axCalls = 0
         let e = background(poster) { axCalls += 1 }
@@ -65,9 +77,36 @@ import Testing
             #expect(!out.ok && out.via == "none" && out.error == Executor.noInputPermission, "\(cmd)")
         }
         #expect(poster.log.isEmpty && e.postedCount == 0 && e.held.isEmpty && axCalls == 0)
+        #expect(e.lastPID == nil)  // no app was chosen for keys
         for cmd: Command in [.wait(ms: 0), .say(text: "hi"), .done(text: "ok")] {
             #expect(e.execute(cmd, mapping: m).ok, "\(cmd)")
         }
+    }
+
+    /// The permission is said first: with it off, a missing or covered target
+    /// would only send the model around another refusal.
+    @Test func backgroundSaysThePermissionBeforeAnyTargetCheck() {
+        let poster = RecordingPoster()
+        let missing = Executor(mode: .background, targetApp: "Not Running", poster: poster)
+        missing.appPID = { _ in nil }
+        missing.canPostInput = { false }
+        #expect(missing.execute(.click(x: 100, y: 100, button: .left, count: 1), mapping: m).error == Executor.noInputPermission)
+        #expect(missing.execute(.press(keys: ["r"]), mapping: m).error == Executor.noInputPermission)
+        missing.canPostInput = { true }
+        #expect(missing.execute(.press(keys: ["r"]), mapping: m).error == "no_target_app")
+
+        let covered = background(poster)
+        covered.screenWindows = { [own = covered.ownPID] in
+            [ScreenWindow(pid: own, layer: 1000, x: 0, y: 0, w: 1000, h: 1000, owner: "Freefall"),
+             ScreenWindow(pid: 990_102, x: 0, y: 0, w: 1000, h: 1000, owner: "Claude"),
+             ScreenWindow(pid: Self.brave, x: 0, y: 0, w: 1000, h: 1000, owner: "Brave Browser")]
+        }
+        covered.canPostInput = { false }
+        #expect(covered.execute(.click(x: 100, y: 100, button: .left, count: 1), mapping: m).error == Executor.noInputPermission)
+        covered.canPostInput = { true }
+        #expect(covered.execute(.click(x: 100, y: 100, button: .left, count: 1), mapping: m).error?
+            .hasPrefix("off_target_point") == true)
+        #expect(poster.log.isEmpty)
     }
 
     @Test func withThePermissionTheSameLinesPost() {

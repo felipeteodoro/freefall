@@ -38,7 +38,7 @@ from ..tasks import TaskStore
 from ..tasks.routines import Recording
 from ..elements import ElementStore
 from ..types import Frame
-from .dispatch import DryRunOnly, MissingKey, SessionBrain, WireGate, WireSink, scripted
+from .dispatch import NO_INPUT_PERMISSION, DryRunOnly, MissingKey, SessionBrain, WireGate, WireSink, scripted
 from . import routines
 
 HEADER = struct.Struct(">BdI")
@@ -1218,6 +1218,7 @@ class Session:
         "stale_target": "the screen changed; try again",
         "mode_unavailable": "that mode is not available",
         "guide_mode": "Guide mode never acts; switch to Background or Drive to run it",
+        "no_input_permission": NO_INPUT_PERMISSION,
     }
 
     def start_instant(self, text, intent, mode=None, decider=None, user=False):
@@ -1477,8 +1478,11 @@ class Session:
             finally:
                 if not (result and result[-1].endswith(" (ok)")):
                     # Denied, blocked, refused (Guide mode), stopped or failed:
-                    # the app replaces its "Inserting" note.
-                    await self.emit("error", code="insert", message="Insert did not run")
+                    # the app replaces its "Inserting" note. Without
+                    # Accessibility nothing can work: say what to turn on.
+                    blocked = bool(result) and "(error: no_input_permission" in result[-1]
+                    message = f"Insert did not run: {NO_INPUT_PERMISSION}" if blocked else "Insert did not run"
+                    await self.emit("error", code="insert", message=message)
                 await self.label("Listening")
 
         self.job = asyncio.create_task(run())

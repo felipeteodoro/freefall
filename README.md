@@ -242,7 +242,7 @@ The on-device Canary model uses this setting for English (`en`), French (`fr`), 
 | Microphone | push to talk, open only while the talk shortcut (⌃Space by default) is held |
 | Input Monitoring | only if macOS refuses the listen-only input tap without it |
 
-Without Accessibility, macOS drops every click, key and drag Freefall sends and reports no error, so Freefall checks before each step that sends input: if Accessibility is off it sends nothing and the task stops with "Task stopped: macOS is blocking Freefall's clicks and keys" and the setting to turn on. Screen Recording alone is not enough: the model can still see the screen, but nothing it does arrives.
+Without Accessibility, macOS drops every click, key and drag Freefall sends and reports no error, so Freefall checks before each step that sends input: if Accessibility is off it sends nothing and the task stops with "Task stopped: macOS is blocking Freefall's clicks and keys" and the setting to turn on. Screen Recording alone is not enough: the model can still see the screen, but nothing it does arrives. If the switch already looks on (after a new build's signature, it can belong to the old build), remove Freefall from the list with − and add it again.
 
 If screen capture cannot start, the overlay says why. Check Screen Recording for Freefall under System Settings > Privacy & Security; after granting it, quit and reopen Freefall, since macOS applies the permission only to a new launch. In Private mode, select an app and keep its window visible on the current desktop, then reconnect. Private mode never falls back to sharing your whole display.
 

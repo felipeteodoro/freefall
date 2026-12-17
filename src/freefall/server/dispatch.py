@@ -360,10 +360,13 @@ MAX_RECOVERIES = 2  # refusals in a row before the task stops
 # The macOS client could not post input at all (`no_input_permission`):
 # macOS drops an app's clicks and keys without an error until the user turns
 # on Accessibility for it, so no other line can work. The task stops with
-# this as its reason, which the user reads as "Task stopped: ...".
+# this as its reason, which the user reads as "Task stopped: ...". After a
+# new signature the switch can still look on for the old build: macOS then
+# needs Freefall removed from the list and added again.
 NO_INPUT_PERMISSION = (
     "macOS is blocking Freefall's clicks and keys. Turn on Freefall in System Settings > "
-    "Privacy & Security > Accessibility, then ask again"
+    "Privacy & Security > Accessibility (if it already looks on, remove it with − and add it again), "
+    "then ask again"
 )
 # Confirmations nobody answered that become planner feedback in one run
 # (Background mode). Counted apart from MAX_RECOVERIES and reset only by a

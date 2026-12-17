@@ -21,6 +21,8 @@ from freefall.server.dispatch import NO_INPUT_PERMISSION, recoverable, stop_reas
 from freefall.commands import parse_line
 from brain_host import as_brain_host
 from test_background_recovery import planner, refuse
+from test_companion import FIELD_FOCUS
+from test_instant import NoNetwork
 from test_server import client, send, until
 
 # The macOS client's refusal, word for word (Executor.noInputPermission).
@@ -36,7 +38,10 @@ def test_the_stop_names_the_setting_and_is_never_a_recoverable_refusal():
     assert stop_reason(drag, CLIENT_ERROR, {}) == NO_INPUT_PERMISSION
     assert stop_reason(drag, "no_input_permission", {}) == NO_INPUT_PERMISSION
     assert "Privacy & Security > Accessibility" in NO_INPUT_PERMISSION
+    assert "add it again" in NO_INPUT_PERMISSION  # a switch that looks on can belong to an older build
     assert len("Task stopped: " + NO_INPUT_PERMISSION) <= 300  # the status line's limit
+    # An instant command's message keeps all of it with the longest title it shows.
+    assert len(f"“{'x' * 80}” did not run: {NO_INPUT_PERMISSION}") <= 300
     for mode in ("background", "drive", "dry-run", "guide"):
         assert recoverable(CLIENT_ERROR, mode) is None
     # Other failures keep their wording.
@@ -67,3 +72,33 @@ def test_the_task_stops_at_the_first_refused_line_and_says_what_to_turn_on(monke
     message = asyncio.run(run())
     assert message == "Task stopped: " + NO_INPUT_PERMISSION
     assert len(seen) == 1  # no second turn drawing into nothing
+
+
+def test_an_instant_command_says_what_to_turn_on(monkeypatch):
+    NoNetwork(monkeypatch)
+
+    async def run():
+        async with client("background") as (ws, s):
+            await send(ws, "input.text.append", text="next tab")
+            c = (await until(ws, "computer.commands"))["cmds"][0]
+            assert c["line"] == "press control+tab"
+            await refuse(ws, c, CLIENT_ERROR)
+            err = await until(ws, "error", code="instant")
+            await asyncio.wait_for(s.job, 3)
+            return err["message"]
+
+    assert asyncio.run(run()) == f"“next tab” did not run: {NO_INPUT_PERMISSION}"
+
+
+def test_insert_says_what_to_turn_on(monkeypatch):
+    async def run():
+        async with client("background") as (ws, s):
+            await send(ws, "client.state", **FIELD_FOCUS)
+            await send(ws, "answer.insert", text="The meeting is at 3 pm.")
+            c = (await until(ws, "computer.commands"))["cmds"][0]
+            await refuse(ws, c, CLIENT_ERROR)
+            err = await until(ws, "error", code="insert")
+            await asyncio.wait_for(s.job, 3)
+            return err["message"]
+
+    assert asyncio.run(run()) == f"Insert did not run: {NO_INPUT_PERMISSION}"
