@@ -20,6 +20,7 @@ from ..act.events import HeldState, OSEvent
 from ..act.executor import ExecResult
 from ..act.keys import MODIFIERS
 from ..act.mapping import Mapping
+from ..capture.ring import shows_after
 from ..clock import ActionTiming, SessionClock
 from .. import draw
 from ..commands import (
@@ -145,7 +146,11 @@ DONE_CHECK_VERBS = frozenset(
 )
 # How many such checks one run gets. After it, a done is taken as before
 # (the no-change check after a click or Return, then step_done): a planner
-# that keeps writing actions with done never loops on this check.
+# that keeps writing actions with done never loops on this check. When the
+# done reply typed or sent text, the turn after the check skips its lines if
+# it starts them again (the repeat guard, `_repeats`): they would type it
+# twice. In a message task, once anything was typed or sent, a done is never
+# held: another turn could send the message twice (step_done still checks it).
 DONE_CHECKS = 1
 # How the check names what ran: (one, many).
 INPUT_NAMES = {
@@ -700,12 +705,19 @@ class Brain:
         # Told to act through its functions (TEXT_INSTEAD_OF_ACTING); cleared by a turn that acts.
         self._text_nudged = False
         # Look before done (`_check_before_done`): the input lines this turn
-        # ran (verbs, DONE_CHECK_VERBS), the frame it planned on and the ring's
-        # change count read just before it, and the checks this run used.
+        # ran (verbs, DONE_CHECK_VERBS) and when the last one was posted (the
+        # session clock, and the client's own when it said), the frame this
+        # turn planned on and the ring's change count read just before it,
+        # the checks this run used, and whether this turn and this run typed
+        # or sent anything (`types_or_sends`).
         self._turn_inputs: list[str] = []
+        self._turn_typed = False
+        self._input_t: float | None = None
+        self._input_client_t: float | None = None
         self._plan_frame: Frame | None = None
         self._plan_changes: int | None = None
         self._done_checks = 0
+        self._typed_or_sent = False
         # Chat target check (`_holds_for_chat`), on in planner runs that act
         # (`_run`). Not in dry-run and guide mode, and not for direct command
         # batches (`raw`: MCP act, Live act, Insert), whose lines are not
@@ -1652,6 +1664,9 @@ class Brain:
                 cmd.verb == "move" and (self._held_at is not None or self.gate.mouse_held())
             ):
                 self._turn_inputs.append(cmd.verb)
+                self._input_t, self._input_client_t = timing.dispatched_t, res.posted_client_t
+            if types_or_sends(cmd):
+                self._turn_typed = self._typed_or_sent = True
         if res.error:
             timing.extra["error"] = res.error
             self._not_run(cmd)
@@ -2385,25 +2400,33 @@ class Brain:
         return no_change
 
     def _unchanged_since_plan(self) -> bool:
-        """True when the screen is known to look exactly as it did in the
-        frame this turn planned on: the ring counted no changed frame since
-        then, and its newest frame is that frame or has the same bytes (a
-        heartbeat of the same picture). False whenever it cannot tell (no
-        change count, no frame): the check then claims nothing."""
-        base, c0 = self._plan_frame, self._plan_changes
-        if base is None or not isinstance(c0, int) or isinstance(c0, bool):
+        """True only when a frame proves the screen looks exactly as it did
+        in the frame this turn planned on: the newest frame shows the screen
+        after the last input line (ring.shows_after: captured after it was
+        posted), it has the same bytes as the planned frame, and the ring
+        counted no changed frame since then. No frame after the input yet (a
+        change gate below its threshold, a heartbeat still to come), or no
+        change count: False, and the check claims nothing."""
+        base, c0, t = self._plan_frame, self._plan_changes, self._input_t
+        if base is None or t is None or not isinstance(c0, int) or isinstance(c0, bool):
             return False
         if getattr(self.ring, "changes", None) != c0:
             return False
         newest = self.ring.newest()
-        return newest is not None and (newest is base or newest.jpeg == base.jpeg)
+        return (
+            newest is not None
+            and newest is not base
+            and newest.jpeg == base.jpeg
+            and shows_after(newest, t, self._input_client_t)
+        )
 
     def _wants_done_check(self, turn: int) -> bool:
         """This turn wrote done after input lines that ran, and the run still
         has its check and a turn for it (`_check_before_done`). Never for a
         scripted planner (the app's `fake:` models, server/dispatch.py
         `scripted`): it replays fixed lines and never looks, so another turn
-        would only run its last lines again."""
+        would only run its last lines again. Never in a message task once
+        anything was typed or sent: another turn could send it twice."""
         return (
             self.cfg.check_done_after_input
             and not self.cfg.dry_run
@@ -2412,41 +2435,81 @@ class Brain:
             and bool(self._turn_inputs)
             and self._done_checks < DONE_CHECKS
             and turn < self.cfg.max_turns
+            and not (self._typed_or_sent and self._messaging())
         )
 
-    async def _check_before_done(self) -> None:
+    def _refuse_done_after_no_change(self) -> None:
+        """Tell the planner its done was refused: the last click or Return
+        changed nothing on screen (public #624, `_settle`)."""
+        if self.cfg.background:
+            # The app the action went to may be hidden: no claim that it failed.
+            self.feedback.append(
+                "You wrote done, but the screenshot shows no change after your last action, so done "
+                "was not accepted. If the app it went to is behind other windows, do not repeat the "
+                'steps: tell the user with say "..." what you did and that you cannot see the result. '
+                "If the task was already complete before it, reply with done alone; otherwise try "
+                "another way."
+            )
+        else:
+            self.feedback.append(
+                "You wrote done, but your last action changed nothing on screen, so it did not take "
+                "effect. If the task was already complete before it, reply with done alone; "
+                "otherwise try another way."
+            )
+
+    async def _check_before_done(self, turn: int) -> None:
         """A done written in the same reply as input lines: wait for the
         screen to react (`_settle`, whose hint about a last click or Return
         that changed nothing stays), then tell the model to check the next
-        screenshot before it finishes. Said plainly when the screen did not
-        change at all since the frame the reply was planned on."""
+        screenshot before it finishes. Said plainly when a frame proves the
+        screen did not change at all since the frame the reply was planned
+        on (`_unchanged_since_plan`). When the last click or Return changed
+        nothing (`_settle`), the done is refused as it always was (#624)."""
         self._done_checks += 1
-        await self._settle()
+        no_change = await self._settle()
         ran = count_inputs(self._turn_inputs)
         unchanged = self._unchanged_since_plan()
+        # A drag, or moves with the button held: the reply drew strokes.
+        drew = any(v in ("drag", "move") for v in self._turn_inputs)
         self.print(f"done held for a look: {ran} in the same reply" + (", screen unchanged" if unchanged else ""))
-        self._log("done_check", ok=False, reason="input in the done reply", unchanged=unchanged)
-        if not unchanged:
+        self._log("done_look", turn=turn, inputs=len(self._turn_inputs), unchanged=unchanged, drew=drew)
+        if no_change:
+            # The last click or Return changed nothing: that done is refused as it always was (#624).
+            self._log("done_check", ok=False, reason="no visible change after the last action")
+        no_effect = 'If those lines have no visible effect (copy, save), reply with done "..." alone.'
+        # Some canvases (Excalidraw in a browser) ignore drags posted to an
+        # app in the background, while its toolbar still reacts to clicks.
+        drive = (
+            " Some canvases and drawing apps ignore drags sent in background mode: if nothing was drawn, drawing "
+            'may need Drive mode; tell the user that with say "..." instead of drawing again.'
+            if self.cfg.background and drew
+            else ""
+        )
+        if no_change and not unchanged:
+            self._refuse_done_after_no_change()
+            if drive:
+                self.feedback.append(drive.strip())
+        elif not unchanged:
             self.feedback.append(
                 f"You wrote done in the same reply as your {ran}, before seeing what they did, so done was not "
                 "accepted yet. Check that this new screenshot shows the result of those actions. If it does, reply "
                 'with done "..." alone. If it does not, fix only what is missing: never type or send again what the '
-                "screenshot shows already arrived."
+                f"screenshot shows already arrived. {no_effect}{drive}"
             )
         elif self.cfg.background:
-            # The app the input went to may be hidden: no claim that it failed there.
+            # The app the input went to may be hidden: no claim that it failed there (as _settle says, #624).
             self.feedback.append(
                 f"You wrote done, but the screen did not change at all after your {ran}, so done was not accepted. "
-                "Either they did not land, or they went to an app hidden behind other windows. If that app is in "
-                "view, they did not land: in background mode some apps ignore clicks and drags that do not come "
-                "from the user's own pointer (drawing may need Drive mode). Do not run them again the same way: try "
-                'another way, or tell the user with say "..." what you did and that nothing changed on screen.'
+                "If the app they went to is not in view (it may be behind other windows), they may have run there "
+                'all the same: do not repeat them in any way; tell the user with say "..." what you did and that '
+                "you cannot see the result. If that app is in view, they did not land there: try another way, "
+                f"without typing or sending again anything that may already have gone. {no_effect}{drive}"
             )
         else:
             self.feedback.append(
                 f"You wrote done, but the screen did not change at all after your {ran}: they did not land or did "
                 "not take effect, so done was not accepted. The target may be hidden behind another window, or not "
-                "where you aimed. Write done only once a screenshot shows the result."
+                f"where you aimed. {no_effect} Otherwise write done only once a screenshot shows the result."
             )
 
     def _moved_since_mutation(self, client_t: float | None) -> bool:
@@ -2580,6 +2643,7 @@ class Brain:
         turn = 0
         self._cut_offs = 0
         self._done_checks = 0
+        self._typed_or_sent = False
         while turn < self.cfg.max_turns:
             if self.killswitch.stopped:
                 result.status = "stopped"
@@ -2619,7 +2683,7 @@ class Brain:
             self._turn_strokes = self._stroke_points = 0
             self._stroke_capped = False
             self._turn_verbs = set()
-            self._turn_inputs = []
+            self._turn_inputs, self._turn_typed = [], False
             self._turn_actions, self._repeat_blocked = [], []
             self._restarted = None
             # This turn's screenshot is taken after the last turn's lines ran
@@ -2731,9 +2795,14 @@ class Brain:
                     # Input lines ran in the done reply, unseen: the model
                     # looks at a fresh screenshot first. Its next done is
                     # taken as before (DONE_CHECKS): this never loops.
-                    await self._check_before_done()
+                    await self._check_before_done(turn)
                     if self._after_repeat(changes0, result):
                         break
+                    if self._turn_typed:
+                        # The same lines again would type that text twice: the repeat
+                        # guard skips them if the next turn starts them again. Clicks
+                        # alone keep its usual rule (a Next that moves the screen runs).
+                        self._repeat_streak = max(self._repeat_streak, 1)
                     self._done_summary = None
                     # No early step_done in place of that look: the planner judges its own result.
                     self._turn_mutated = False
@@ -2744,21 +2813,7 @@ class Brain:
                     # (public #624): that is not done, whatever the summary says.
                     self.print("done refused: the last action changed nothing on screen")
                     self._log("done_check", ok=False, reason="no visible change after the last action")
-                    if self.cfg.background:
-                        # The app the action went to may be hidden: no claim that it failed.
-                        self.feedback.append(
-                            "You wrote done, but the screenshot shows no change after your last action, so done "
-                            "was not accepted. If the app it went to is behind other windows, do not repeat the "
-                            'steps: tell the user with say "..." what you did and that you cannot see the result. '
-                            "If the task was already complete before it, reply with done alone; otherwise try "
-                            "another way."
-                        )
-                    else:
-                        self.feedback.append(
-                            "You wrote done, but your last action changed nothing on screen, so it did not take "
-                            "effect. If the task was already complete before it, reply with done alone; "
-                            "otherwise try another way."
-                        )
+                    self._refuse_done_after_no_change()
                     if self._after_repeat(changes0, result):
                         break
                     if turn < self.cfg.max_turns:

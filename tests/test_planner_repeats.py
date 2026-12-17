@@ -25,11 +25,22 @@ def test_a_failed_done_check_does_not_reset_repeated_clicks(limit):
 
 def test_a_failed_verifier_check_does_not_reset_repeated_actions():
     """Typing is outside the no-change check: the verifier refuses the done."""
+    brain, provider, backend, _ = _live(['type "video"\ndone "opened"\n', 'type "film"\ndone "opened"\n'], max_turns=6)
+    result = asyncio.run(brain.run("open the video"))
+    # The first done waits for a look (brain/loop.py `_check_before_done`);
+    # the second is refused by the verifier, then repeated until skipped.
+    assert result.status == "stuck" and result.turns == 4 and len(provider.calls) == 4
+    feedback = provider.calls[3]["messages"][1].content
+    assert "Verifier thinks" in feedback and "exactly the same actions" in feedback
+
+
+def test_a_reply_that_typed_with_done_is_not_typed_again_after_its_look():
     brain, provider, backend, _ = _live('type "video"\ndone "opened"\n', max_turns=6)
     result = asyncio.run(brain.run("open the video"))
-    assert result.status == "stuck" and result.turns == 3 and len(provider.calls) == 3
-    feedback = provider.calls[2]["messages"][1].content
-    assert "Verifier thinks" in feedback and "exactly the same actions" in feedback
+    # The look, then the same reply: its typing is skipped, and the done the
+    # verifier refuses ends the run.
+    assert result.status == "stuck" and result.turns == 2 and len(provider.calls) == 2
+    assert [e.text for e in backend.posted if e.kind == "unicode"] == ["video"]
 
 
 def test_shorter_third_attempt_reports_only_the_skipped_prefix():

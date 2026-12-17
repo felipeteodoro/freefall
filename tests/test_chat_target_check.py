@@ -43,16 +43,6 @@ from freefall.elements import ElementStore, parse_table
 from test_brain import _live, _screen_moves_after_each_action, make
 
 
-@pytest.fixture(autouse=True)
-def no_look_before_done(monkeypatch):
-    """A reply that types and sends with done now gets a look first
-    (brain/loop.py `_check_before_done`), and the fake planner would answer
-    it by repeating its last reply, which a planner that looks does not do.
-    These tests are about which lines run, so they start without it; the
-    look in a message task is tested in test_verify_before_done.py."""
-    monkeypatch.setattr("freefall.brain.loop.DONE_CHECKS", 0)
-
-
 TASK = "manda uma mensagem pro Lucas Vieira no WhatsApp dizendo que chego às 10"
 SENT = "chego às 10"
 # The chat row the planner clicked, then the message and Return in the same turn.
@@ -260,9 +250,10 @@ def test_the_app_the_client_works_in_makes_a_message_task():
 
 def test_other_tasks_still_click_type_and_press_return_in_one_turn():
     script = 'click 640 120\ntype "cats"\npress return\ndone "searched"\n'
-    brain, provider, backend = run([script])
+    # Not a message: the done after that input waits for a look (brain/loop.py `_check_before_done`).
+    brain, provider, backend = run([script, 'done "searched"\n'])
     result = asyncio.run(brain.run("search for cats in Brave"))
-    assert result.status == "done" and result.turns == 1 and typed(backend) == ["cats"]
+    assert result.status == "done" and result.turns == 2 and typed(backend) == ["cats"]
     assert MESSAGING_HINT not in contexts(provider)[0]
 
 
@@ -821,9 +812,9 @@ def test_said_the_usual_ways_a_message_still_waits_for_a_look_at_the_chat(task):
 
 def test_a_search_for_football_teams_is_not_a_message():
     script = 'click 640 120\ntype "football teams"\npress return\ndone "searched"\n'
-    brain, provider, backend = run([script])
+    brain, provider, backend = run([script, 'done "searched"\n'])
     result = asyncio.run(brain.run("search for the best football teams in Brave"))
-    assert result.status == "done" and result.turns == 1 and typed(backend) == ["football teams"]
+    assert result.status == "done" and result.turns == 2 and typed(backend) == ["football teams"]
 
 
 # ------------------------------------------------- the server sink's result
