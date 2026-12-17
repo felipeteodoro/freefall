@@ -144,7 +144,9 @@ BACKGROUND_HINT = (
     "Mode: background. You act inside app windows while the user keeps their own pointer and keyboard focus. "
     "Keys go to the app you last opened or clicked in, so system-wide shortcuts (Spotlight, the app switcher, "
     'Mission Control) do nothing: open or switch apps with open "Name", and click inside a window before '
-    'typing or pressing keys there. open "Name" does not bring the app to the front: its window may stay '
+    'typing or pressing keys there. To use another app, write open "Name" before clicking in it; a click where '
+    "the app you work in is behind another window is refused. "
+    'open "Name" does not bring the app to the front: its window may stay '
     "behind other windows, so the screenshot may not show it or what your keys did there. A line marked ok "
     "under Confirmed commands ran; a screenshot that did not change is not evidence that it failed. Never run "
     'steps again only because you cannot see their result: tell the user with say "..." what you did and '

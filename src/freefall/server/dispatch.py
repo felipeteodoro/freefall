@@ -347,6 +347,14 @@ RECOVERY_HINTS = {
     "background_focus": "focusing that element would bring its app to the front, which Background mode never "
     "does. Click it by its position, or type into it with type #N; if it really needs focus, say so with say "
     "and ask the user to switch to Drive mode.",
+    # macOS Background mode: the point was not on the app's window in front
+    # there (another window covers it, or no window is there). The client
+    # checks before it posts anything; the line's own error names the point
+    # and, with no fixed app, offers open "Name" for the app in front.
+    "off_target_point": "in Background mode clicks, drags and scrolls reach only the part of an app that is visible "
+    "at that point, and nothing was sent. Never aim at controls the screenshot does not show. When the reply "
+    'offers open "Name", write it first to act on the app in front there. For an app behind another window, ask '
+    "the user with say to bring it to the front, then look again: Drive mode alone does not bring it forward.",
 }
 MAX_RECOVERIES = 2  # refusals in a row before the task stops
 # Confirmations nobody answered that become planner feedback in one run

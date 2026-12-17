@@ -159,6 +159,10 @@ def test_doing_something_else_after_the_warning_goes_on():
 def test_background_hint_says_the_app_may_be_hidden_and_ok_lines_ran():
     assert "behind other windows" in BACKGROUND_HINT
     assert "not evidence that it failed" in BACKGROUND_HINT and "marked ok" in BACKGROUND_HINT
+    # A click on another app's window over the one it works in is refused
+    # (macOS `off_target_point`), so switching apps starts with open.
+    assert 'To use another app, write open "Name" before clicking in it' in BACKGROUND_HINT
+    assert "behind another window is refused" in BACKGROUND_HINT
 
 
 def test_background_return_without_a_change_is_not_called_a_failure():

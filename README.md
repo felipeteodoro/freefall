@@ -253,7 +253,7 @@ If screen capture cannot start, the overlay says why. Check Screen Recording for
 | Mode | What it does | Your pointer | When you touch the mouse or keyboard |
 |---|---|---|---|
 | Dry-run | Plans the input and shows the companion at the target. Posts nothing. | untouched | the current command stops |
-| Background (app default) | Acts in the app it is working on through Accessibility (press, focus, insert text), else sends input to that app only. Another app can stay in front. | never moves | nothing: keep working in other apps |
+| Background (app default) | Acts in the app it is working on through Accessibility (press, focus, insert text), else sends input to that app only. Another app can stay in front, but on macOS a click, drag or scroll goes out only where that app's window is the one in front: where another window covers it, nothing is sent and the step is refused. | never moves | nothing: keep working in other apps |
 | Drive | Uses the real mouse and keyboard, like a person. Needs "Allow Drive mode" in Settings. | moves | you take over: the command stops and held keys and buttons are released |
 | Guide | Answers "how do I...?" out loud, then flies the companion to the right spot with a label and can circle, highlight or draw an arrow. Never clicks or types: the app refuses every acting command in this mode. | never moves | nothing: you are meant to follow along |
 
@@ -423,7 +423,7 @@ circle X Y R        arrow X1 Y1 X2 Y2   highlight X Y W H    clear   (ink on the
 | open mailto:hello@example.com?subject=Hello%20there | Start a draft in the default mail app. Only `subject` and `body` are supported. Private mode refuses mail drafts. |
 | again, a little more | repeats the last scroll (or half of it) within 15 seconds |
 
-On macOS, after Background opens an app such as Safari, subsequent keys go to that app. If Freefall cannot identify a single matching process, it refuses the keystroke. A subsequent `click` command can select a window for the next keystroke.
+On macOS, after Background opens an app such as Safari, subsequent keys go to that app. If Freefall cannot identify a single matching process, it refuses the keystroke. A `click` on another app's window, at a point where the app Freefall works in has no window, moves the next keystrokes to that app. A click, drag or scroll at a point where the app it works in is behind another window posts nothing and is refused (`off_target_point`): the model writes `open "Name"` to switch to the app in front, or asks you to bring the hidden app forward. A click still goes through to a system panel in front (such as an app's Open or Save panel), and to an app you switched to after Freefall started working in the other one. In Private mode, whose screenshots show the shared app's windows in full, a covered part of the shared app is not refused.
 
 Coordinates are screenshot pixels; the executor maps them to screen points. When the app limits itself to one target app, each turn also lists that app's accessibility elements as `#N`, and the model can act on an element by its number instead of guessing pixels. The app checks the element again right before acting and refuses if it changed.
 
