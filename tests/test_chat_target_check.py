@@ -42,6 +42,17 @@ from freefall.decide.fake import FakeDecider
 from freefall.elements import ElementStore, parse_table
 from test_brain import _live, _screen_moves_after_each_action, make
 
+
+@pytest.fixture(autouse=True)
+def no_look_before_done(monkeypatch):
+    """A reply that types and sends with done now gets a look first
+    (brain/loop.py `_check_before_done`), and the fake planner would answer
+    it by repeating its last reply, which a planner that looks does not do.
+    These tests are about which lines run, so they start without it; the
+    look in a message task is tested in test_verify_before_done.py."""
+    monkeypatch.setattr("freefall.brain.loop.DONE_CHECKS", 0)
+
+
 TASK = "manda uma mensagem pro Lucas Vieira no WhatsApp dizendo que chego às 10"
 SENT = "chego às 10"
 # The chat row the planner clicked, then the message and Return in the same turn.

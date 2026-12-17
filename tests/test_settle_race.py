@@ -14,6 +14,7 @@ import asyncio
 import time
 from io import BytesIO
 
+import pytest
 from PIL import Image
 
 from brain_host import as_brain_host
@@ -26,6 +27,15 @@ from freefall.types import Frame
 from test_server import client, send, until
 
 TIMEOUT = 1.5
+
+
+@pytest.fixture(autouse=True)
+def no_look_before_done(monkeypatch):
+    """`click; done` in one reply now gets a look first (brain/loop.py
+    `_check_before_done`, tested in test_verify_before_done.py). These tests
+    drive the done path's own no-change check, which such a done reaches
+    once that look is used: they start there."""
+    monkeypatch.setattr("freefall.brain.loop.DONE_CHECKS", 0)
 
 
 def jpeg(color):
