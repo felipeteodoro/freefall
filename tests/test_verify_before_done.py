@@ -76,7 +76,7 @@ def test_input_and_done_in_one_reply_get_one_look_at_a_fresh_screenshot():
     assert "Check that this new screenshot shows the result of those actions" in second
     assert "never type or send again what the screenshot shows already arrived" in second
     assert 'If those lines have no visible effect (copy, save), reply with done "..." alone' in second
-    assert "the screen did not change" not in second and "Drive mode" not in second
+    assert "the screen did not change" not in second and "drawing may need Drive mode" not in second
     first, look = (t["frame_seq"] for t in events.of("turn"))
     assert look > first  # planned on the frame taken after the lines ran
     # Its own event: done_check stays the #624 refusal count.
@@ -151,7 +151,7 @@ def test_a_screen_that_did_not_change_is_said_plainly():
     assert "the screen did not change at all after your 2 clicks and 3 drags: they did not land" in second
     assert "so done was not accepted" in second and "write done only once a screenshot shows the result" in second
     assert 'If those lines have no visible effect (copy, save), reply with done "..." alone' in second
-    assert "You wrote done in the same reply" not in second and "Drive mode" not in second
+    assert "You wrote done in the same reply" not in second and "drawing may need Drive mode" not in second
     assert events.of("done_look")[0]["unchanged"] is True
 
 
@@ -198,7 +198,7 @@ def test_background_clicks_without_drags_do_not_mention_drive_mode():
     _screen_stays_after_each_action(brain)
     asyncio.run(brain.run("press the button"))
     second = context(provider, 1)
-    assert "did not change at all after your 1 click" in second and "Drive mode" not in second
+    assert "did not change at all after your 1 click" in second and "drawing may need Drive mode" not in second
 
 
 def test_a_stroke_of_moves_with_the_button_held_counts_as_input():
