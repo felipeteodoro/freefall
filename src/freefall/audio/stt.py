@@ -18,9 +18,11 @@ means the service detects it.
 
 A vocabulary hint (`vocabulary_hint`) lists app names the user is likely to
 say ("Excalidraw", the app in front), so a proper noun is not heard as common
-words ("Scarlet draw"). It goes as the transcription `prompt` (whisper.cpp's
-whisper-server reads the same form field) and into Gemini's prompt. It is
-names only, never screen text or history, and it never sets the language.
+words ("Scarlet draw"). It goes only to speech to text on this Mac (a
+whisper-local or other OpenAI-compatible server on a loopback address), as
+the transcription `prompt` form field that whisper.cpp's whisper-server
+reads. Cloud services (OpenAI, Groq, Gemini, a remote server) get no hint.
+It is names only, never screen text or history, and never sets the language.
 """
 
 from __future__ import annotations
@@ -128,12 +130,28 @@ def _words(text: str) -> list[str]:
     return re.findall(r"\w+", text.casefold())
 
 
+def _fewest_names(words: list[str], names: list[list[str]]) -> int:
+    """The fewest hint names that make up `words` end to end, in any order
+    and with repeats; 0 when `words` is not made of hint names only."""
+    fewest: list[int | None] = [0] + [None] * len(words)
+    for i in range(len(words)):
+        if fewest[i] is None:
+            continue
+        for name in names:
+            j = i + len(name)
+            if words[i:j] == name and (fewest[j] is None or fewest[i] + 1 < fewest[j]):
+                fewest[j] = fewest[i] + 1
+    return fewest[-1] or 0
+
+
 def unless_echo(text: str, vocabulary: str) -> str:
-    """`text`, or "" when it is only the vocabulary hint read back: Whisper
-    can write its prompt out on audio with no clear words. Only a hint of two
-    names or more is caught; a user who says one app's name is heard."""
+    """`text`, or "" when it is only hint names read back: Whisper can write
+    its prompt out on audio with no clear words. Two names or more, in any
+    order, punctuation ignored, count as an echo; a user who says one app's
+    name alone is heard."""
     text = text.strip()
-    if "," in vocabulary and text and _words(text) == _words(vocabulary):
+    names = [w for name in vocabulary.split(",") if (w := _words(name))]
+    if text and names and _fewest_names(_words(text), names) >= 2:
         return ""
     return text
 
@@ -195,7 +213,7 @@ class OpenAITranscription:
         self._key = api_key
         self.base_url = base_url
         self.language = normalize_language(language)
-        self.vocabulary = vocabulary  # vocabulary_hint(); "" = no prompt field
+        self.vocabulary = vocabulary  # vocabulary_hint(), on this Mac only (with_vocabulary); "" = no prompt
         self.last_ms = 0.0
         self.last_request: dict[str, str] = {}  # form fields of the last call (tests, logs); never the key
 
@@ -203,9 +221,7 @@ class OpenAITranscription:
         data = {"model": self.model, "response_format": "json"}
         if self.language:
             data["language"] = self.language
-        # OpenAI's diarizing model takes no prompt; every other model, Groq
-        # and whisper-server read it (whisper.cpp examples/server).
-        if self.vocabulary and "diarize" not in self.model:
+        if self.vocabulary:  # whisper-server reads it (whisper.cpp examples/server)
             data["prompt"] = self.vocabulary
         return data
 
@@ -235,23 +251,19 @@ class OpenAITranscription:
 class GeminiTranscription:
     _PROMPT = "Transcribe this audio verbatim. Return only the spoken words, or an empty string if there is no speech."
 
-    def __init__(self, model: str, api_key: str | None, base_url: str, language: str = "", vocabulary: str = ""):
+    def __init__(self, model: str, api_key: str | None, base_url: str, language: str = ""):
         self.model = (model or "gemini-3.5-flash-lite").removeprefix("models/")
         self.name = f"gemini:{self.model}"
         self._key = api_key
         self.base_url = base_url
         self.language = normalize_language(language)
-        self.vocabulary = vocabulary  # vocabulary_hint(); "" = none
         self.last_ms = 0.0
 
     @property
     def prompt(self) -> str:
-        prompt = self._PROMPT
-        if self.vocabulary:
-            prompt += f" Names the speaker may say, spelled this way: {self.vocabulary}."
         if not self.language:
-            return prompt
-        return f"The speaker uses {language_name(self.language)}. " + prompt
+            return self._PROMPT
+        return f"The speaker uses {language_name(self.language)}. " + self._PROMPT
 
     @property
     def key_missing(self) -> bool:
@@ -289,7 +301,7 @@ class GeminiTranscription:
             for part in cand.get("content", {}).get("parts", [])
             if part.get("text") and not part.get("thought")
         ]
-        return unless_echo("".join(parts), self.vocabulary)
+        return "".join(parts).strip()
 
 
 class LocalURLError(ValueError):
@@ -459,51 +471,67 @@ def voice_stays_local(config: Config) -> bool:
     return split_spec(config.stt)[0] == LOCAL_VENDOR or is_local(config.stt)
 
 
+def _on_this_mac(url: str) -> bool:
+    """`url` is a literal loopback address, by loopback_url's rules."""
+    try:
+        loopback_url(url)
+    except LocalURLError:
+        return False
+    return True
+
+
+def hint_stays_on_this_mac(config: Config) -> bool:
+    """Does `config.stt` take a vocabulary hint and keep it on this Mac? The
+    whisper-local server, or an OpenAI-compatible server on a loopback
+    address. Cloud services and the speech models the brain runs itself (no
+    prompt input) do not."""
+    vendor, _ = split_spec(config.stt)
+    if vendor == LOCAL_VENDOR:
+        return True
+    return vendor == "openai-compatible" and _on_this_mac(config.base_url_unchecked(vendor))
+
+
 def stt_vocabulary(config: Config, apps: Iterable[str | None] = (), notes: bool = True) -> str:
-    """The vocabulary hint for `config.stt`, most likely names first: `apps`
-    (the session's target app, the app the client reports in front), then
-    the apps the user keeps notes for, then the apps Freefall ships drawing
-    tips for (app_tips.py). The notes' app names go only to speech to text
-    that stays on this device: a cloud service gets just the app in front and
-    the shipped names. `notes`: the session's own notes switch."""
-    names = list(apps)
+    """The vocabulary hint for `config.stt`, "" unless it stays on this Mac
+    (hint_stays_on_this_mac). Most likely names first, so the 200-character
+    cap only ever drops the notes' apps: `apps` (the session's target app,
+    the app the client reports in front), then the apps Freefall ships
+    drawing tips for (app_tips.py), then the apps the user keeps notes for.
+    `notes`: the session's own notes switch."""
+    if not hint_stays_on_this_mac(config):
+        return ""
+    names = [*apps, *APP_NAMES]
     data_dir = getattr(config, "data_dir", "")
-    if notes and getattr(config, "app_notes", True) and data_dir and voice_stays_local(config):
+    if notes and getattr(config, "app_notes", True) and data_dir:
         try:
             names += list(AppNotes.in_data_dir(data_dir).all())
         except AppNotesError:
             pass  # a broken notes file means no names from it, not a failed utterance
-    names += APP_NAMES
     return vocabulary_hint(names)
 
 
 def with_vocabulary(stt: STT, vocabulary: str) -> STT:
-    """`stt`, told `vocabulary` when it takes a hint (OpenAI-compatible,
-    whisper-local, Gemini); any other speech to text, or a stand-in, as is."""
-    if vocabulary and isinstance(stt, (OpenAITranscription, GeminiTranscription)):
+    """`stt`, told `vocabulary` when it is an OpenAI-compatible server on this
+    Mac (whisper-local included); any other speech to text, a cloud service
+    or a stand-in, as is."""
+    if vocabulary and isinstance(stt, OpenAITranscription) and _on_this_mac(stt.base_url):
         stt.vocabulary = vocabulary
     return stt
 
 
-def make_stt(spec: str, config: Config, vocabulary: str = "") -> STT:
-    """`vocabulary`: a vocabulary_hint() line for the services that take one
-    (OpenAI-compatible, whisper-local, Gemini); "" sends none."""
+def make_stt(spec: str, config: Config) -> STT:
     vendor, model = split_spec(spec)
     language = getattr(config, "stt_language", "")
     if vendor == "fake":
         return FakeSTT(model)
     if vendor == LOCAL_VENDOR:
-        return LocalWhisper(model, config.base_url_unchecked(LOCAL_VENDOR), language, vocabulary=vocabulary)
+        return LocalWhisper(model, config.base_url_unchecked(LOCAL_VENDOR), language)
     if vendor in {"openai", "groq", "openai-compatible"}:
-        return OpenAITranscription(
-            model, config.api_key(vendor), config.base_url(vendor), vendor, language, vocabulary=vocabulary
-        )
+        return OpenAITranscription(model, config.api_key(vendor), config.base_url(vendor), vendor, language)
     if vendor == "deepseek":
         return DeepSeekTranscription(config.api_key("deepseek"), config.base_url("deepseek"))
     if is_local(spec):
         return LocalTranscription(spec, normalize_language(language))
     if vendor == "gemini":
-        return GeminiTranscription(
-            model, config.api_key("gemini"), config.base_url("gemini"), language, vocabulary=vocabulary
-        )
+        return GeminiTranscription(model, config.api_key("gemini"), config.base_url("gemini"), language)
     raise ValueError(f"unknown STT {spec!r}")

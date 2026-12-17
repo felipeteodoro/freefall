@@ -632,10 +632,11 @@ class Session:
             self.early = None
 
     def stt(self):
-        """Speech to text for one utterance, told the names of the session's
-        target app and the app the client reports in front (plus the apps
-        with notes or tips: audio/stt.py stt_vocabulary), so a spoken app name
-        comes out spelled right. App names only."""
+        """Speech to text for one utterance. When it runs on this Mac it is
+        told the names of the session's target app and the app the client
+        reports in front (plus the apps with tips or notes: audio/stt.py
+        stt_vocabulary), so a spoken app name comes out spelled right. App
+        names only; a cloud service gets no hint."""
         apps = [self.target_app, self.state.get("frontmost_app")]
         return with_vocabulary(make_stt(self.cfg.stt, self.cfg), stt_vocabulary(self.cfg, apps, notes=self.app_notes))
 

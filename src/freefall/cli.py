@@ -947,7 +947,7 @@ async def _voice_start(args, cfg: Config, decider, brain, out):
     from .audio.early import early_enabled
 
     try:
-        # No app in front is known here: the vocabulary is the apps with notes or tips.
+        # No app in front is known here: the hint (on this Mac only) is the apps with tips or notes.
         stt = with_vocabulary(make_stt(cfg.stt, cfg), stt_vocabulary(cfg))
     except ValueError as exc:  # unknown spec, or a local STT URL that is not loopback
         raise SystemExit(f"speech-to-text: {exc}") from None
