@@ -24,6 +24,27 @@ local). Atualizado a cada rodada de trabalho.
 | `fix/mic-followups` | microfone: troca de perfil do AirPods | revisado ("ship"), no `felipe/dev` |
 | `fix/background-focus-gate-v2` | problema 3, refeito | revisado ("ship"), no `felipe/dev` |
 | `fix/message-target-followups` | ajustes menores do problema 4 | conferido, no `felipe/dev` |
+| `fix/verify-before-done` | rodada 4: olhar a tela antes de aceitar "pronto" | revisado ("ship" com ajustes, feitos), no `felipe/dev` |
+| `fix/background-hidden-target` | rodada 4: Background recusa clique em janela coberta | revisado ("ship" com ajustes, feitos), no `felipe/dev` |
+| `fix/drawing-tips-and-voice-vocab` | rodada 4: dicas do Excalidraw e nomes de apps para o whisper local | revisado ("ship" com ajustes, feitos), no `felipe/dev` |
+
+## Rodada 4: resultado (17/12, madrugada)
+
+**Motivo:** no teste do Felipe (16/12, 21:18), o Freefall não desenhou nada no Excalidraw e disse que tinha desenhado. O histórico mostrou quatro causas:
+1. o whisper ouviu "Nature draw in Scarlet draw" em vez de "Now draw in Excalidraw";
+2. o Brave estava atrás da janela do Claude, e o modelo chutou onde ficava a barra de ferramentas;
+3. no Background sem app fixo, cada clique vai para a janela que está por cima, então os cliques e arrastos provavelmente caíram no Claude;
+4. o modelo mandou ações e "pronto" na mesma resposta, sem olhar o resultado.
+
+**Entrou no `felipe/dev`** (suíte Python completa: 3908 passando, 35 pulados, nenhuma falha; Swift Core 277, Client 222, App 49, todos passando; ruff limpo):
+
+- **Olhar antes do "pronto"** (`fix/verify-before-done`): quando a mesma resposta tem ações de mouse ou teclado e `done`, o `done` fica segurado e o modelo ganha um turno a mais com a tela nova (uma vez por tarefa, sem loop). "A tela não mudou nada" só é dito com prova (um quadro depois da última ação, com os mesmos bytes). No Background, se o app pode estar escondido, o modelo é instruído a não repetir nada e avisar o usuário; com arrastos, lembra que alguns canvas ignoram arrastos em segundo plano. Em tarefas de mensagem que já digitaram ou enviaram, não há turno a mais (evita mensagem duplicada). Desligado em dry-run, Guide, último turno e planejadores de teste.
+- **Janela coberta no Background** (`fix/background-hidden-target`): antes de clicar, arrastar ou rolar, o app confere a lista de janelas. Se a janela do app em que ele está trabalhando estiver coberta por outro app naquele ponto, a linha é recusada antes de qualquer ação, e o modelo recebe `off_target_point` com o nome do app da frente e o que fazer (`open "Nome"` ou pedir ao usuário para trazer o app). Exceções: painéis do sistema (Salvar/Abrir), app para o qual o usuário trocou, e o modo Privado (cliques em partes cobertas continuam indo para o app alvo; outros apps nunca são nomeados).
+- **Dicas do Excalidraw** (`fix/drawing-tips-and-voice-vocab`): atalhos das ferramentas, como desenhar, rotular e ligar formas, fluxograma com cmd+seta e importação de Mermaid, conferidos no código do Excalidraw (0d0121807d4b). Aparecem só quando o app da frente é o Excalidraw, ou quando um navegador está na frente e o pedido ou um `open` cita o Excalidraw. Guide recebe só os fatos; dry-run não recebe "olhe antes do done". Ficam separadas das notas do usuário.
+- **Nomes de apps para o whisper local:** o pedido de transcrição leva o campo `prompt` com os nomes do app alvo, do app da frente, dos apps com dicas e dos apps com notas (até 200 caracteres). Só vai para transcrição que fica no Mac (whisper-local ou servidor em loopback); a transcrição na nuvem continua igual. Uma transcrição que só repete dois ou mais desses nomes é descartada como eco.
+- **Modelo de voz:** o whisper-server do Felipe passou do `ggml-small` para o `ggml-large-v3-turbo-q5_0` (574 MB, SHA-256 conferido), com cerca de 660 MB de memória. A cópia do LaunchAgent antigo está em `freefall-whisper/com.felipeteodoro.freefall-whisper.plist.small-backup`. Teste com voz sintética: "Now draw in Excalidraw" só saiu certo com o `prompt` de nomes.
+
+**Não testado ao vivo:** nenhuma das quatro mudanças rodou no Excalidraw de verdade (regra: não pilotar a tela). Falta o Felipe testar.
 
 ## Rodada 3: resultado (16/12, noite)
 
@@ -156,11 +177,11 @@ verificação TLS); #380, #277, #242, #84, #799 (dependências); #447 (script qu
 - **Problemas 2 e 5:** o `main` já tem uma trava contra passos repetidos (`loop.py`); nenhum PR resolve o caso da janela coberta.
 - **Problema 6:** nenhum PR trata a resposta em texto do Computer Use.
 
-## Próximos passos (atualizado 16/12, noite)
+## Próximos passos (atualizado 17/12, madrugada)
 
-1. Build do app com a rodada 3 e teste no Mac: AirPods (apertar várias vezes seguidas, tirar e pôr os fones), WhatsApp (mensagem para o Lucas Vieira) e Brave (aba nova com URL e Return).
-2. Assinatura local estável: Felipe aprovou. A identidade "Freefall Local Signing" está no keychain próprio `freefall-signing` (só neste Mac); o app é assinado com ela e o cérebro dentro dele continua ad-hoc. Depois de liberar as permissões uma vez, os próximos builds as mantêm.
-3. Depois:
+1. Teste da rodada 4 no Mac: no Excalidraw (Drive e Background, com o Brave atrás de outra janela), pedir um fluxo de três caixas; conferir se o Freefall olha a tela antes do "pronto", se recusa o clique em janela coberta e se a voz entende "Excalidraw".
+2. Depois:
+   - Adobe Illustrator: dicas não entraram (a documentação da Adobe não abriu para conferir os atalhos);
    - o cliente macOS mandar o `subrole` do foco (campos de busca nativos aparecem como AXTextField com subrole AXSearchField);
-   - Windows e Rust: caixas de várias linhas aparecem como "field" e o Return ainda passa pela nota do avaliador;
+   - Windows e Rust: caixas de várias linhas aparecem como "field" e o Return ainda passa pela nota do avaliador; o Background do Windows ainda para a tarefa em vez de recuperar;
    - itens "talvez" da triagem: #392 (manter o `brain.log`), #353, #417, #479.
