@@ -15,6 +15,14 @@
 `stt_language` (config, `--stt-language`) is an ISO 639-1 code such as "es"
 sent as the transcription `language` (Gemini: named in its prompt); empty
 means the service detects it.
+
+A vocabulary hint (`vocabulary_hint`) lists app names the user is likely to
+say ("Excalidraw", the app in front), so a proper noun is not heard as common
+words ("Scarlet draw"). It goes only to speech to text on this Mac (a
+whisper-local or other OpenAI-compatible server on a loopback address), as
+the transcription `prompt` form field that whisper.cpp's whisper-server
+reads. Cloud services (OpenAI, Groq, Gemini, a remote server) get no hint.
+It is names only, never screen text or history, and never sets the language.
 """
 
 from __future__ import annotations
@@ -26,10 +34,13 @@ import math
 import re
 import time
 import wave
+from collections.abc import Iterable
 from typing import Protocol
 
 import httpx
 
+from ..app_notes import AppNotes, AppNotesError
+from ..app_tips import APP_NAMES
 from ..config import Config, split_spec
 from ..providers._http import _safe_error_text, client
 from .local_speech import LocalTranscription, is_local
@@ -79,6 +90,72 @@ def language_name(code: str | None) -> str:
     return LANGUAGES.get(base, base)
 
 
+# Whisper reads at most 224 prompt tokens (half its 448-token text context;
+# whisper.cpp trims a longer one to its end). A short list of names stays far
+# below that in any script and leaves the audio, not the hint, in charge.
+VOCABULARY_MAX_CHARS = 200
+VOCABULARY_MAX_NAME = 40
+_NAME_CHARS = re.compile(r"^[\w .&+'-]+$")
+
+
+def vocabulary_hint(names: Iterable[str | None], limit: int = VOCABULARY_MAX_CHARS) -> str:
+    """App names as one comma-separated line for the transcription prompt,
+    in the order given, each once (case ignored), "" when there are none.
+
+    A bare list, not a sentence: an English sentence could pull a Portuguese
+    request toward English, a list of names does not. Names longer than
+    VOCABULARY_MAX_NAME or with characters an app name does not need (commas,
+    quotes, line breaks) are left out, and so is any name that would take the
+    line past `limit` characters."""
+    out: list[str] = []
+    seen: set[str] = set()
+    size = 0
+    for name in names:
+        if not isinstance(name, str) or not name.isprintable():
+            continue
+        name = " ".join(name.split())
+        key = name.casefold()
+        if not name or key in seen or len(name) > VOCABULARY_MAX_NAME or not _NAME_CHARS.match(name):
+            continue
+        added = len(name) + (2 if out else 0)
+        if size + added > limit:
+            continue
+        out.append(name)
+        seen.add(key)
+        size += added
+    return ", ".join(out)
+
+
+def _words(text: str) -> list[str]:
+    return re.findall(r"\w+", text.casefold())
+
+
+def _fewest_names(words: list[str], names: list[list[str]]) -> int:
+    """The fewest hint names that make up `words` end to end, in any order
+    and with repeats; 0 when `words` is not made of hint names only."""
+    fewest: list[int | None] = [0] + [None] * len(words)
+    for i in range(len(words)):
+        if fewest[i] is None:
+            continue
+        for name in names:
+            j = i + len(name)
+            if words[i:j] == name and (fewest[j] is None or fewest[i] + 1 < fewest[j]):
+                fewest[j] = fewest[i] + 1
+    return fewest[-1] or 0
+
+
+def unless_echo(text: str, vocabulary: str) -> str:
+    """`text`, or "" when it is only hint names read back: Whisper can write
+    its prompt out on audio with no clear words. Two names or more, in any
+    order, punctuation ignored, count as an echo; a user who says one app's
+    name alone is heard."""
+    text = text.strip()
+    names = [w for name in vocabulary.split(",") if (w := _words(name))]
+    if text and names and _fewest_names(_words(text), names) >= 2:
+        return ""
+    return text
+
+
 VENDOR_LABELS = {"openai": "OpenAI", "groq": "Groq", "deepseek": "DeepSeek", "gemini": "Gemini"}
 
 
@@ -121,13 +198,22 @@ KEYLESS_VENDORS = {"openai-compatible"}
 
 
 class OpenAITranscription:
-    def __init__(self, model: str, api_key: str | None, base_url: str, vendor: str = "openai", language: str = ""):
+    def __init__(
+        self,
+        model: str,
+        api_key: str | None,
+        base_url: str,
+        vendor: str = "openai",
+        language: str = "",
+        vocabulary: str = "",
+    ):
         self.model = model
         self.vendor = vendor
         self.name = f"{vendor}:{model}"
         self._key = api_key
         self.base_url = base_url
         self.language = normalize_language(language)
+        self.vocabulary = vocabulary  # vocabulary_hint(), on this Mac only (with_vocabulary); "" = no prompt
         self.last_ms = 0.0
         self.last_request: dict[str, str] = {}  # form fields of the last call (tests, logs); never the key
 
@@ -135,6 +221,8 @@ class OpenAITranscription:
         data = {"model": self.model, "response_format": "json"}
         if self.language:
             data["language"] = self.language
+        if self.vocabulary:  # whisper-server reads it (whisper.cpp examples/server)
+            data["prompt"] = self.vocabulary
         return data
 
     @property
@@ -157,7 +245,7 @@ class OpenAITranscription:
         self.last_ms = (time.perf_counter() - t0) * 1000
         if resp.status_code >= 400:
             raise RuntimeError(f"STT HTTP {resp.status_code}: {_safe_error_text(resp.content, 200)}")
-        return (resp.json().get("text") or "").strip()
+        return unless_echo(resp.json().get("text") or "", self.vocabulary)
 
 
 class GeminiTranscription:
@@ -250,8 +338,8 @@ class LocalWhisper(OpenAITranscription):
     refused (never followed), proxy settings from the environment are ignored
     (a proxy would carry the audio off the Mac), and no key is sent."""
 
-    def __init__(self, model: str, base_url: str, language: str = "", timeout_s: float = 60.0):
-        super().__init__(model or LOCAL_DEFAULT_MODEL, None, loopback_url(base_url), LOCAL_VENDOR, language)
+    def __init__(self, model: str, base_url: str, language: str = "", timeout_s: float = 60.0, vocabulary: str = ""):
+        super().__init__(model or LOCAL_DEFAULT_MODEL, None, loopback_url(base_url), LOCAL_VENDOR, language, vocabulary)
         self.timeout_s = timeout_s
 
     @property
@@ -284,7 +372,7 @@ class LocalWhisper(OpenAITranscription):
             raise RuntimeError(f"local speech-to-text answered with a redirect (HTTP {resp.status_code}); refused")
         if resp.status_code >= 400:
             raise RuntimeError(f"local STT HTTP {resp.status_code}: {_safe_error_text(resp.content, 200)}")
-        return (resp.json().get("text") or "").strip()
+        return unless_echo(resp.json().get("text") or "", self.vocabulary)
 
 
 async def probe_local(base_url: str, timeout_s: float = 1.0) -> str:
@@ -381,6 +469,54 @@ def voice_stays_local(config: Config) -> bool:
     model the brain runs itself ("Voice stays on this Mac"). Live mode, which
     streams the mic to its model, is refused then."""
     return split_spec(config.stt)[0] == LOCAL_VENDOR or is_local(config.stt)
+
+
+def _on_this_mac(url: str) -> bool:
+    """`url` is a literal loopback address, by loopback_url's rules."""
+    try:
+        loopback_url(url)
+    except LocalURLError:
+        return False
+    return True
+
+
+def hint_stays_on_this_mac(config: Config) -> bool:
+    """Does `config.stt` take a vocabulary hint and keep it on this Mac? The
+    whisper-local server, or an OpenAI-compatible server on a loopback
+    address. Cloud services and the speech models the brain runs itself (no
+    prompt input) do not."""
+    vendor, _ = split_spec(config.stt)
+    if vendor == LOCAL_VENDOR:
+        return True
+    return vendor == "openai-compatible" and _on_this_mac(config.base_url_unchecked(vendor))
+
+
+def stt_vocabulary(config: Config, apps: Iterable[str | None] = (), notes: bool = True) -> str:
+    """The vocabulary hint for `config.stt`, "" unless it stays on this Mac
+    (hint_stays_on_this_mac). Most likely names first, so the 200-character
+    cap only ever drops the notes' apps: `apps` (the session's target app,
+    the app the client reports in front), then the apps Freefall ships
+    drawing tips for (app_tips.py), then the apps the user keeps notes for.
+    `notes`: the session's own notes switch."""
+    if not hint_stays_on_this_mac(config):
+        return ""
+    names = [*apps, *APP_NAMES]
+    data_dir = getattr(config, "data_dir", "")
+    if notes and getattr(config, "app_notes", True) and data_dir:
+        try:
+            names += list(AppNotes.in_data_dir(data_dir).all())
+        except AppNotesError:
+            pass  # a broken notes file means no names from it, not a failed utterance
+    return vocabulary_hint(names)
+
+
+def with_vocabulary(stt: STT, vocabulary: str) -> STT:
+    """`stt`, told `vocabulary` when it is an OpenAI-compatible server on this
+    Mac (whisper-local included); any other speech to text, a cloud service
+    or a stand-in, as is."""
+    if vocabulary and isinstance(stt, OpenAITranscription) and _on_this_mac(stt.base_url):
+        stt.vocabulary = vocabulary
+    return stt
 
 
 def make_stt(spec: str, config: Config) -> STT:

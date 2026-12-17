@@ -20,7 +20,7 @@ from .. import draw, instant
 from ..app_notes import AppNotes
 from ..audio.local_speech import LocalSpeechError, is_local
 from ..audio.early import EarlyTranscriber, early_enabled
-from ..audio.stt import AudioTooLong, MissingSTTKey, make_stt, voice_stays_local
+from ..audio.stt import AudioTooLong, MissingSTTKey, make_stt, stt_vocabulary, voice_stays_local, with_vocabulary
 from ..audio.utterance import clean_transcript, heard_speech, is_stop
 from ..brain import BrainConfig
 from ..brain.loop import REPEATED_STEPS
@@ -631,12 +631,21 @@ class Session:
             self.early.cancel()
             self.early = None
 
+    def stt(self):
+        """Speech to text for one utterance. When it runs on this Mac it is
+        told the names of the session's target app and the app the client
+        reports in front (plus the apps with tips or notes: audio/stt.py
+        stt_vocabulary), so a spoken app name comes out spelled right. App
+        names only; a cloud service gets no hint."""
+        apps = [self.target_app, self.state.get("frontmost_app")]
+        return with_vocabulary(make_stt(self.cfg.stt, self.cfg), stt_vocabulary(self.cfg, apps, notes=self.app_notes))
+
     def feed_early(self, payload):
         if self.early is None:
             try:
                 if not early_enabled(self.cfg):
                     return
-                self.early = EarlyTranscriber(make_stt(self.cfg.stt, self.cfg), 24000)
+                self.early = EarlyTranscriber(self.stt(), 24000)
             except Exception:
                 return  # a bad setting or STT: transcribe at release as before
         self.early.feed(payload, self.audio)
@@ -653,7 +662,7 @@ class Session:
                     self.telemetry.event("stt_early", wait_ms=round(early.stats.wait_ms, 1))
             if text is None:
                 # Silence is never transcribed (nor sent to a cloud speech service).
-                text = await make_stt(self.cfg.stt, self.cfg).transcribe(pcm, 24000) if heard_speech(pcm, 24000) else ""
+                text = await self.stt().transcribe(pcm, 24000) if heard_speech(pcm, 24000) else ""
             # Speech-to-text writes noise as tags ("[BLANK_AUDIO]", "(coughing)"):
             # those are not a request, so nothing is planned for them.
             text = clean_transcript(text)
