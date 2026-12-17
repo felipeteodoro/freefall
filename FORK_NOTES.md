@@ -28,6 +28,24 @@ local). Atualizado a cada rodada de trabalho.
 | `fix/background-hidden-target` | rodada 4: Background recusa clique em janela coberta | revisado ("ship" com ajustes, feitos), no `felipe/dev` |
 | `fix/drawing-tips-and-voice-vocab` | rodada 4: dicas do Excalidraw e nomes de apps para o whisper local | revisado ("ship" com ajustes, feitos), no `felipe/dev` |
 | `fix/input-permission-check` | sem Acessibilidade, recusar a entrada e dizer o que ligar | revisado ("ship" com ajustes, feitos), no `felipe/dev` |
+| `merge/upstream-v0.3.0` | versão oficial 0.3.0 (301ada2) juntada ao fork | revisado (fusão correta; 2 ajustes do microfone, feitos), no `felipe/dev` |
+
+## Versão oficial 0.3.0 juntada (17/12, noite)
+
+O projeto original lançou a 0.3.0 em 17/12 (14 commits desde o nosso ponto de partida; 393 arquivos). A fusão (`merge/upstream-v0.3.0`, juntada ao `felipe/dev`) teve conflito em 24 arquivos, cerca de 50 trechos, quase todos no núcleo do cérebro (`loop.py`, `session.py`, `gate.py`) e no app (`AppState.swift`, `Audio.swift`, `ClientSession.swift`). Regra usada: manter o comportamento dos dois lados; quando os dois corrigiram a mesma coisa, ficar com uma solução só.
+
+**O que veio da 0.3.0:** voz Live full-duplex (opcional), escolha automática do melhor modelo no primeiro uso (o modelo escolhido pelo usuário sempre vale), login com o plano do ChatGPT, push-to-talk que usa um modelo de voz do próprio Mac quando a transcrição falha, aviso "No microphone audio" quando o microfone fica mudo, Return em campo de chat ou texto pedindo confirmação, a confirmação que nunca se aprova sozinha (ignora aprovações no primeiro meio segundo), campos de busca enviados como `AXSearchField`, e os PRs que tínhamos aplicado antes e que agora vieram na versão oficial (a regra do #665 no gate, por exemplo).
+
+**Decisões onde os dois lados mexeram:**
+- **Microfone:** ficou o nosso `MicStreamer` inteiro (24 kHz, espera do 0 Hz na troca de perfil do AirPods, "Microphone was not ready", "Microphone unavailable"); da 0.3.0 entraram o aviso de microfone mudo e o microfone falso dos testes. A queda para o formato do nó quando o hardware lê 0 Hz, da 0.3.0, foi descartada: é o que quebra o AirPods.
+- **Modelo por provedor:** o último modelo usado com cada provedor (PR #805, que a 0.3.0 não trouxe) continua; sem histórico, vale a escolha do benchmark da 0.3.0.
+- **Return e espaço:** uma regra só (`focus_floor`). Base nossa; da 0.3.0 entraram o Return num editor de texto conhecido (nova linha sem perguntar) e a regra da tabela de elementos (campo de uma linha pergunta, menos busca e barra de endereço). A barra de endereço é reconhecida pelo nome em inglês ("Address and search bar"); o Mac do Felipe está em inglês, então o Brave dele passa. Em português o Brave a chama de "Barra de endereço e de pesquisa".
+- **Resposta cortada:** um caminho só, o nosso (`ReplyCutOff`), agora também para Anthropic, OpenAI e Vercel quando param no limite de tokens. Resposta sem nenhum texto encerra a tarefa com "the planner returned no text" (como na 0.3.0), em vez de tentar de novo.
+- **Acessibilidade:** a checagem da 0.3.0 no app (pedido digitado ou falado) e a nossa no executor (`no_input_permission`, que pega pedidos pelo MCP e a permissão perdida no meio) ficaram as duas; a frase agora usa o nome que o macOS dá à permissão.
+
+**Revisão independente:** fusão correta. Dois achados no microfone, corrigidos (`2fe88f8`): na troca de perfil do AirPods o aviso "No microphone audio" aparecia por engano (agora o vigia recomeça enquanto o microfone espera) e uma corrida rara entre o último pedaço de áudio e o soltar da tecla (agora sob a mesma trava).
+
+**Testes:** Python 5919 passando, 44 pulados, 3 falhas esperadas; Swift Core 320, Client 369, App 115, todos passando; ruff limpo. As 3 falhas esperadas (`tests/test_lines_parity_fixture.py`) comparam com o leitor de comandos em Rust da 0.3.0 (usado só no Windows e Linux), que ainda não tem os PRs #740, #782 e #494 que aplicamos. O teste `insertGoesToTheBrainThenRunsInTheDryRunExecutor` espera no máximo 1 s e falhou uma vez sob carga; passou ao repetir.
 
 ## Acessibilidade desligada (17/12, tarde)
 
@@ -189,11 +207,12 @@ verificação TLS); #380, #277, #242, #84, #799 (dependências); #447 (script qu
 - **Problemas 2 e 5:** o `main` já tem uma trava contra passos repetidos (`loop.py`); nenhum PR resolve o caso da janela coberta.
 - **Problema 6:** nenhum PR trata a resposta em texto do Computer Use.
 
-## Próximos passos (atualizado 17/12, tarde)
+## Próximos passos (atualizado 17/12, noite)
 
 1. Teste da rodada 4 no Mac, agora com a Acessibilidade ligada (antes de testar entrada, conferir no `TCC.db` que `kTCCServiceAccessibility` do `ai.freefall.app` está em 2): no Excalidraw (Drive e Background, com o Brave atrás de outra janela), pedir um fluxo de três caixas; conferir se o Freefall olha a tela antes do "pronto", se recusa o clique em janela coberta e se a voz entende "Excalidraw".
 2. Depois:
    - Adobe Illustrator: dicas não entraram (a documentação da Adobe não abriu para conferir os atalhos);
-   - o cliente macOS mandar o `subrole` do foco (campos de busca nativos aparecem como AXTextField com subrole AXSearchField);
+   - feito na 0.3.0: o cliente macOS manda campos de busca como `AXSearchField`; falta a tabela de elementos dizer se o campo está dentro de uma página (hoje uma busca de página escolhida pela tabela não pergunta antes do Return);
+   - portar os PRs #740, #782 e #494 para o leitor de comandos em Rust e regenerar `clients/brain/lines/tests/fixtures/lines_cases.json`;
    - Windows e Rust: caixas de várias linhas aparecem como "field" e o Return ainda passa pela nota do avaliador; o Background do Windows ainda para a tarefa em vez de recuperar;
    - itens "talvez" da triagem: #392 (manter o `brain.log`), #353, #417, #479.
