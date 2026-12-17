@@ -77,6 +77,12 @@ public final class Executor {
     private var pendingOpenPath: String?
     /// Background mode tries AX before events. Off = always CGEventPostToPid.
     public var preferAX = true
+    /// Whether macOS lets this process post input events (Accessibility).
+    /// Without it macOS drops every posted click, key and drag with no
+    /// error, and the line would come back ok with nothing done (Felipe's
+    /// Excalidraw tests after a permission reset). Set from the poster in
+    /// init: a recording poster (dry-run, Guide, tests) can always post.
+    public var canPostInput: () -> Bool = { true }
     /// OS events actually posted (not planned), for proofs and tests.
     public private(set) var postedCount = 0
     /// Element focused by the last background click, used by `type`.
@@ -311,6 +317,7 @@ public final class Executor {
         // Dry-run and Guide never get a poster that can reach the OS.
         self.poster = poster ?? (mode == .dryRun || mode == .guide ? RecordingPoster() : CGEventPoster())
         self.clock = clock
+        if self.poster is CGEventPoster { canPostInput = { CGEventPoster.canPost } }
     }
 
     public var inputBackend: String {
@@ -323,6 +330,15 @@ public final class Executor {
 
     /// Guide mode's refusal, for every command that is not guide-safe.
     public static let guideRefusal = "guide_mode: Guide never acts; point, circle or say instead"
+
+    /// The refusal when macOS would drop the line's events: nothing was sent.
+    public static let noInputPermission = "no_input_permission: macOS is not letting Freefall control the mouse and "
+        + "keyboard (Accessibility is off for Freefall in System Settings > Privacy & Security), so nothing was sent"
+
+    /// The line would post input events that macOS is going to drop.
+    func lacksPostAccess(_ planned: [OSEvent]) -> Bool {
+        planned.contains { $0.kind != .sleep } && !canPostInput()
+    }
 
     // MARK: - Target resolution
 
@@ -381,6 +397,9 @@ public final class Executor {
             return ExecOutcome(ok: true, via: cmd.isMutating || cursor != nil ? "dry-run" : "noop", postedAt: clock.now(),
                                planned: planned, cursor: cursor)
         case .drive:
+            if lacksPostAccess(planned) {
+                return ExecOutcome(ok: false, error: Self.noInputPermission, via: "none", planned: planned, cursor: cursor)
+            }
             // A release without a point (`release_mouse`) always goes through.
             if targetApp != nil, restrictClicksToTarget, planned.contains(where: { $0.kind == .mouseDown || $0.kind == .scroll || ($0.kind == .mouseUp && $0.x != nil) }) {
                 // HID events land on the frontmost window under the point:
@@ -451,6 +470,11 @@ public final class Executor {
         default:
             break
         }
+
+        // Without Accessibility both paths fail: AX actions are refused and
+        // posted events are dropped. Said before any target check, so the
+        // model is not sent around another refusal first.
+        if lacksPostAccess(planned) { return fail(Self.noInputPermission) }
 
         // Pointer lines (click, double, drag, scroll, move) look at what is
         // on screen at their points: one window list per line.

@@ -47,7 +47,9 @@ public final class CGEventPoster: EventPoster {
         source?.localEventsSuppressionInterval = 0
     }
 
-    public static var canPost: Bool { CGPreflightPostEventAccess() }
+    /// macOS posts our events only with Accessibility (or the narrower
+    /// post-event access); without it they are dropped with no error.
+    public static var canPost: Bool { CGPreflightPostEventAccess() || AXIsProcessTrusted() }
 
     /// kCGMouseEventWindowUnderMousePointer(ThatCanHandleThisEvent).
     static let windowUnderPointer = CGEventField(rawValue: 91)!

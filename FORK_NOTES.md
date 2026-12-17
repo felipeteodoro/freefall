@@ -27,6 +27,18 @@ local). Atualizado a cada rodada de trabalho.
 | `fix/verify-before-done` | rodada 4: olhar a tela antes de aceitar "pronto" | revisado ("ship" com ajustes, feitos), no `felipe/dev` |
 | `fix/background-hidden-target` | rodada 4: Background recusa clique em janela coberta | revisado ("ship" com ajustes, feitos), no `felipe/dev` |
 | `fix/drawing-tips-and-voice-vocab` | rodada 4: dicas do Excalidraw e nomes de apps para o whisper local | revisado ("ship" com ajustes, feitos), no `felipe/dev` |
+| `fix/input-permission-check` | sem Acessibilidade, recusar a entrada e dizer o que ligar | revisado ("ship" com ajustes, feitos), no `felipe/dev` |
+
+## Acessibilidade desligada (17/12, tarde)
+
+**O que aconteceu:** no teste da rodada 4 (17/12, 13:22), o Freefall "desenhava", mas só o ponteiro do próprio app se mexia. O registro de permissões do macOS (`/Library/Application Support/com.apple.TCC/TCC.db`) mostrava a Acessibilidade do Freefall **desligada** desde o reset de 16/12, 21:15, com a Gravação de Tela ligada. Sem Acessibilidade, o macOS descarta todo clique, tecla e arrasto que o app manda, sem erro; o executor respondia "Dragged" e o modelo seguiu desenhando no vazio por 10 turnos. Os testes do Excalidraw da rodada 3 (16/12, 21:16 a 21:19) também rodaram assim, então as causas listadas na rodada 4 foram só parte do problema. O Felipe ligou a Acessibilidade às 13:27.
+
+**Correção** (`fix/input-permission-check`):
+- o executor do macOS confere a permissão antes de cada linha que manda entrada (Drive e Background, antes de AX e das checagens de janela) e recusa com `no_input_permission`, sem mandar nada;
+- o cérebro para a tarefa com "Task stopped: macOS is blocking Freefall's clicks and keys. Turn on Freefall in System Settings > Privacy & Security > Accessibility (if it already looks on, remove it with − and add it again), then ask again"; comandos instantâneos e o Insert mostram a mesma frase;
+- `no_input_permission` entrou na lista de erros do protocolo, e o README explica o caso.
+
+**Revisão independente:** "ship" com ajustes. Ajustes feitos: a frase cobre a chave que parece ligada mas é de um build antigo; teste de que o app de verdade usa a checagem real; teste de que a permissão é dita antes de app ausente ou janela coberta; mensagens do comando instantâneo e do Insert. Ficou de fora: um comando por elemento (`press #N`) feito com a tabela de antes da perda da permissão volta como `stale_target`, e a tarefa para na linha seguinte.
 
 ## Rodada 4: resultado (17/12, madrugada)
 
@@ -177,9 +189,9 @@ verificação TLS); #380, #277, #242, #84, #799 (dependências); #447 (script qu
 - **Problemas 2 e 5:** o `main` já tem uma trava contra passos repetidos (`loop.py`); nenhum PR resolve o caso da janela coberta.
 - **Problema 6:** nenhum PR trata a resposta em texto do Computer Use.
 
-## Próximos passos (atualizado 17/12, madrugada)
+## Próximos passos (atualizado 17/12, tarde)
 
-1. Teste da rodada 4 no Mac: no Excalidraw (Drive e Background, com o Brave atrás de outra janela), pedir um fluxo de três caixas; conferir se o Freefall olha a tela antes do "pronto", se recusa o clique em janela coberta e se a voz entende "Excalidraw".
+1. Teste da rodada 4 no Mac, agora com a Acessibilidade ligada (antes de testar entrada, conferir no `TCC.db` que `kTCCServiceAccessibility` do `ai.freefall.app` está em 2): no Excalidraw (Drive e Background, com o Brave atrás de outra janela), pedir um fluxo de três caixas; conferir se o Freefall olha a tela antes do "pronto", se recusa o clique em janela coberta e se a voz entende "Excalidraw".
 2. Depois:
    - Adobe Illustrator: dicas não entraram (a documentação da Adobe não abriu para conferir os atalhos);
    - o cliente macOS mandar o `subrole` do foco (campos de busca nativos aparecem como AXTextField com subrole AXSearchField);
