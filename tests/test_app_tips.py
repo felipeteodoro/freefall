@@ -1,6 +1,7 @@
 """Built-in drawing-app tips (app_tips.py): they reach the model only while
-the task is in that app, stay capped, use the client's shortcut key, sit apart
-from the user's per-app notes and never touch them, and never weaken safety."""
+the task is in that app, fit the run's mode, stay capped, use the client's
+shortcut key, sit apart from the user's per-app notes and never touch them,
+and never weaken safety."""
 
 import asyncio
 import json
@@ -9,7 +10,7 @@ import re
 import pytest
 
 from freefall.app_notes import AppNotes
-from freefall.app_tips import CANVAS_LINES, MAX_CHARS, MAX_LINES, TIPS, tips_for
+from freefall.app_tips import ACT_LINES, LIVE_LINES, MAX_CHARS, MAX_LINES, TIPS, tips_for
 from freefall.brain.prompt import build_context
 from freefall.platforms import PLATFORMS
 from freefall.types import Frame
@@ -57,6 +58,8 @@ def test_tips_match_the_app_the_task_is_in(app, said, opened):
         ("Mail", ["reply to Anna"], []),
         ("Google Chrome", ["draw a flowchart"], ["https://example.com/"]),  # a canvas, but not Excalidraw
         ("Notes", ["Nature draw in Scarlet draw."], []),  # what the speech-to-text heard
+        ("Mail", ["email Bob the Excalidraw link"], []),  # another known app: the words do not count
+        ("Microsoft Word", [], ["https://excalidraw.com/"]),
         (None, ["open notexcalidraws"], []),  # a word, not a substring
         (None, [], []),
     ],
@@ -73,7 +76,7 @@ def test_non_text_inputs_are_ignored():
 @pytest.mark.parametrize("platform", sorted(PLATFORMS))
 def test_every_shipped_tip_set_is_within_the_caps_on_every_platform(platform):
     for tips in TIPS:
-        assert len(tips.lines) + len(CANVAS_LINES) <= MAX_LINES, tips.name  # nothing is cut off silently
+        assert len(tips.lines) + len(ACT_LINES) + len(LIVE_LINES) <= MAX_LINES, tips.name  # nothing cut silently
         _, lines = tips_for(tips.name, platform=platform)
         assert 0 < len(lines) <= MAX_LINES
         assert all(0 < len(line) <= MAX_CHARS and line.isprintable() for line in lines)
@@ -95,7 +98,7 @@ def test_tips_never_ask_for_return_and_never_touch_safety():
     # Return in a web page asks the user first (safety/gate.py), so no step
     # relies on it; and no tip talks about confirmations or the safety rules.
     for tips in TIPS:
-        for line in (*tips.lines, *CANVAS_LINES):
+        for line in (*tips.lines, *ACT_LINES, *LIVE_LINES):
             low = line.lower()
             assert not re.search(r"\b(return|enter)\b", low), line
             assert not re.search(r"confirm|safety|without asking|permission", low), line
@@ -113,6 +116,34 @@ def test_context_lists_tips_under_their_own_head_after_the_users_notes():
     assert lines[head + 1].startswith("- Tool keys: v or 1 select")
 
 
+# ------------------------------------------------------------------ modes
+FACT = "r or 2 rectangle"
+PREFER_KEYS = "Prefer the tool keys"
+DRAGS = "Canvas drawing needs real mouse drags"
+LOOK = "Before done, look at the latest screenshot"
+
+
+def test_a_run_that_acts_gets_the_facts_and_every_acting_line():
+    text = "\n".join(tips_for("Excalidraw", platform="macos")[1])
+    assert FACT in text and PREFER_KEYS in text and DRAGS in text and LOOK in text
+
+
+def test_a_dry_run_is_never_told_to_look_for_its_drawing():
+    # Its screenshot keeps showing the original screen: "look ... add what is
+    # missing" would make it draw again until it runs out of turns.
+    text = "\n".join(tips_for("Excalidraw", platform="macos", dry_run=True)[1])
+    assert FACT in text and PREFER_KEYS in text
+    assert LOOK not in text and DRAGS not in text and "if nothing appears" not in text
+
+
+def test_guide_gets_only_the_apps_facts():
+    # Nothing runs in Guide: no line about pressing, dragging or checking.
+    _, lines = tips_for("Excalidraw", platform="macos", guide=True, dry_run=True)
+    text = "\n".join(lines)
+    assert FACT in text and "Mermaid to Excalidraw" in text and len(lines) == len(TIPS[0].lines)
+    assert PREFER_KEYS not in text and DRAGS not in text and LOOK not in text and "Drive mode" not in text
+
+
 def test_context_without_tips_has_no_tips_block():
     assert "tips for" not in context_with(None)
 
@@ -127,6 +158,30 @@ def test_the_model_sees_tips_when_the_task_names_the_app():
     asyncio.run(brain.run("Now draw a flowchart in Excalidraw"))
     (ctx,) = contexts(provider)
     assert HEAD in ctx and "r or 2 rectangle" in ctx and "Mermaid to Excalidraw" in ctx
+
+
+def test_a_dry_run_brain_gets_no_look_before_done_line():
+    brain, provider, _, _ = make('done "ok"\n', dry_run=True)
+    asyncio.run(brain.run("draw a flowchart in Excalidraw"))
+    ctx = contexts(provider)[0]
+    assert HEAD in ctx and FACT in ctx and LOOK not in ctx and "Mode: dry-run" in ctx
+
+
+def test_a_guide_brain_gets_the_facts_without_acting_lines():
+    brain, provider, _, _ = make('say "Press r, then drag on the canvas."\ndone "ok"\n', guide=True)
+    asyncio.run(brain.run("how do I draw a box in Excalidraw?"))
+    ctx = contexts(provider)[0]
+    assert HEAD in ctx and FACT in ctx and "Mode: guide" in ctx
+    assert PREFER_KEYS not in ctx and DRAGS not in ctx and LOOK not in ctx
+
+
+def test_words_count_only_while_a_browser_or_no_app_is_in_front():
+    fronts = ["Mail", "Safari"]
+    brain, provider, _, _ = make(["click 5 5\n", 'done "ok"\n'])
+    brain.frontmost_app = lambda: fronts.pop(0) if len(fronts) > 1 else fronts[0]
+    asyncio.run(brain.run("draw a flowchart in Excalidraw"))
+    first, second = contexts(provider)
+    assert "tips for" not in first and HEAD in second
 
 
 def test_the_model_sees_no_tips_for_other_tasks():

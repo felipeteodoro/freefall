@@ -1823,6 +1823,8 @@ class Brain:
                 said=[self.task, *self.transcript[-5:]],
                 opened=self._opens,
                 platform=self.cfg.platform,
+                dry_run=self.cfg.dry_run,
+                guide=self.cfg.guide,
             ),
         )
         context = build_context(**parts)
