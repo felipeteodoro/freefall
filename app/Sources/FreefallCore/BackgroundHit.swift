@@ -55,6 +55,11 @@ public enum BackgroundHit {
     /// shields). The target's own windows count on every layer, so its open
     /// menu or popover passes. `target` nil: the app in front at the point
     /// (`.otherApp`), or `.noWindow`.
+    ///
+    /// Known gap, as before this check: another app's window on a layer
+    /// other than 0 (a floating panel, picture in picture, Spotlight, a
+    /// privacy prompt) is skipped, so a point under one still counts as the
+    /// target's and the event goes out to a spot the user cannot see.
     public static func check(_ windows: [ScreenWindow], x: Double, y: Double, target: Int32?, own: Int32) -> PointHit {
         var front: ScreenWindow?
         for w in windows where w.pid != own && w.alpha > 0 && w.contains(x, y) {

@@ -50,7 +50,9 @@ public struct ExecOutcome: Sendable {
 /// * background: AX first (press, focus, insert text, confirm), else
 ///   `CGEventPostToPid` to the target app; the real pointer never moves.
 ///   Pointer events are posted only at points where that app's window is
-///   in front (`BackgroundHit`), else `off_target_point` and nothing is sent.
+///   in front (`BackgroundHit`), else `off_target_point` and nothing is sent
+///   (a system service's window in front, such as an Open or Save panel,
+///   and in Private mode any covering window, do not stop them).
 /// * drive: real `CGEventPost` to the HID stream (moves the pointer).
 ///
 /// Tracks held keys and buttons and releases them on stop, NACK or crash.
@@ -149,6 +151,27 @@ public final class Executor {
     /// Refusals may name the app in front of the target. Off in Private
     /// mode, where the brain never hears of other apps (`reportedFrontmost`).
     public var namesOtherApps = true
+    /// A point where another app's window covers the target's is refused.
+    /// Off in Private mode: its frames show the target's windows in full,
+    /// covered parts included, so the model sees what it aims at there.
+    public var coveredPointsBlock = true
+    /// Whether a pid is a regular app (Dock icon, menu bar). A window of
+    /// anything else, such as the Open and Save panel service of sandboxed
+    /// apps, is never a reason to refuse: it cannot be opened by name, and
+    /// it belongs to the app that showed it. Replaceable in tests.
+    public var isRegularApp: (pid_t) -> Bool = { NSRunningApplication(processIdentifier: $0)?.activationPolicy == .regular }
+    /// The app's element at a point, for the AX-first click. Replaceable in tests.
+    var axElementAt: (pid_t, CGPoint) -> AXNode? = { AXNode.application(pid: $0).elementOrDeepest(at: $1) }
+    /// The frontmost app when the app keys go to (`lastPID`) was chosen: if
+    /// the user has switched apps since, a click on the new frontmost app's
+    /// window goes to it instead of being refused for the app behind it.
+    private(set) var frontWhenChosen: pid_t?
+
+    /// Make `pid` the app keys go to; a different app records which app is frontmost now.
+    func work(in pid: pid_t?) {
+        if pid != lastPID { frontWhenChosen = frontmostPID() }
+        lastPID = pid
+    }
 
     /// CGWindowListCopyWindowInfo rows (front to back) as `ScreenWindow`s.
     static func screenWindows(_ info: [[String: Any]]) -> [ScreenWindow] {
@@ -187,12 +210,12 @@ public final class Executor {
         return lastPID
     }
 
-    /// An app name fit for an error line: printable, no quotes or
+    /// An app name fit for an error line: printable, one line, no quotes or
     /// backslashes, at most 40 characters; nil when nothing is left.
     static func cleanName(_ name: String?) -> String? {
         guard let name else { return nil }
         let clean = String(String.UnicodeScalarView(name.unicodeScalars.filter {
-            !CharacterSet.controlCharacters.contains($0) && $0 != "\"" && $0 != "\\"
+            !CharacterSet.controlCharacters.contains($0) && !CharacterSet.newlines.contains($0) && $0 != "\"" && $0 != "\\"
         })).trimmingCharacters(in: .whitespaces)
         guard !clean.isEmpty else { return nil }
         return clean.count > 40 ? String(clean.prefix(39)) + "…" : clean
@@ -202,38 +225,68 @@ public final class Executor {
     /// plus a note for the user. `shot`: the point in frame pixels, as the
     /// line wrote it. The app in front is named to the brain only when
     /// `nameOthers` (not in Private mode); the local note always names it.
-    static func offTargetPoint(_ hit: PointHit, shot: (x: Int, y: Int), app: String?, nameOthers: Bool)
-        -> (error: String, localNote: String?)
+    /// `canSwitch`: no target app, so `open "Name"` moves input to the app
+    /// in front, and the line does not presume which app the model meant;
+    /// `keysGoThere`: the app behind is the one keys go to.
+    static func offTargetPoint(_ hit: PointHit, shot: (x: Int, y: Int), app: String?, nameOthers: Bool,
+                               canSwitch: Bool = false, keysGoThere: Bool = false) -> (error: String, localNote: String?)
     {
         let at = "point (\(shot.x), \(shot.y))"
-        let target = cleanName(app).map { "\"\($0)\"" } ?? "the target app"
+        let named = cleanName(app).map { "\"\($0)\"" }
+        let target = named ?? "the target app"
+        let onWindow = named.map { "a \($0) window" } ?? "any window of the target app"
         func front(_ w: ScreenWindow) -> (brain: String?, note: String) {
             let name = cleanName(w.owner)
             return (nameOthers ? name.map { "\"\($0)\"" } : nil, name.map { "Blocked by \($0)" } ?? "Blocked by another window")
         }
         switch hit {
+        case .covered(let w) where canSwitch:
+            let f = front(w)
+            let behind = target + (keysGoThere ? " (the app your keys go to)" : "")
+            let other = f.brain.map { "To act on \($0), write open \($0) first" } ?? "To act on the app in front, write open with its name first"
+            return ("off_target_point: \(at) is on \(f.brain ?? "another app's window"), with \(behind) behind it; nothing was sent. "
+                + "\(other); to act on \(target), ask the user to bring it to the front", f.note)
         case .covered(let w):
             let f = front(w)
             return ("off_target_point: \(at) is covered by \(f.brain ?? "another app's window"), with \(target) behind it; "
-                + "nothing was sent. Bring \(target) to the front or switch to Drive mode", f.note)
+                + "nothing was sent. Ask the user to bring \(target) to the front", f.note)
         case .otherApp(let w):
             let f = front(w)
-            return ("off_target_point: \(at) is \(f.brain.map { "on \($0), " } ?? "")not on a \(target) window; nothing was sent",
-                    f.note)
+            return ("off_target_point: \(at) is \(f.brain.map { "on \($0), " } ?? "")not on \(onWindow); nothing was sent", f.note)
         case .noWindow, .target:
-            return ("off_target_point: \(at) is not on a \(target) window; nothing was sent", nil)
+            return ("off_target_point: \(at) is not on \(onWindow); nothing was sent", nil)
         }
     }
 
     /// The refusal outcome for `hit`, naming the app from the window list
     /// (else the running app).
     func offTargetPoint(_ hit: PointHit, shot: (x: Int, y: Int), pid: pid_t, windows: [ScreenWindow],
-                        planned: [OSEvent], cursor: CGPoint?) -> ExecOutcome {
+                        planned: [OSEvent], cursor: CGPoint?, keysGoThere: Bool = false) -> ExecOutcome {
         let name = windows.first(where: { $0.pid == pid && $0.owner?.isEmpty == false })?.owner ?? appName(pid)
-        let msg = Self.offTargetPoint(hit, shot: shot, app: name, nameOthers: namesOtherApps)
+        let msg = Self.offTargetPoint(hit, shot: shot, app: name, nameOthers: namesOtherApps, canSwitch: targetApp == nil,
+                                      keysGoThere: keysGoThere)
         var out = ExecOutcome(ok: false, error: msg.error, via: "none", planned: planned, cursor: cursor)
         out.localNote = msg.localNote
         return out
+    }
+
+    /// Whether `hit` stops a pid-posted pointer event: anything but the
+    /// app's window in front there, except a window of a system service in
+    /// front of it (an Open or Save panel), or any window in front of it in
+    /// Private mode.
+    func refuses(_ hit: PointHit) -> Bool {
+        switch hit {
+        case .target: return false
+        case .covered(let w): return coveredPointsBlock && isRegularApp(w.pid)
+        case .otherApp, .noWindow: return true
+        }
+    }
+
+    /// `pid` is the frontmost app and was not when the app keys go to was
+    /// chosen: the user switched to it since.
+    func userSwitched(to pid: pid_t) -> Bool {
+        guard let front = frontmostPID(), front == pid else { return false }
+        return front != frontWhenChosen
     }
 
     /// The real pointer (Quartz points), where a press without a point lands.
@@ -411,13 +464,21 @@ public final class Executor {
             // its window is covered by another app's, the line is refused
             // before any AX action: the model may mean the app it sees or
             // the one hidden there, and either guess acts on the wrong app.
+            // Two exceptions go to the app in front, as before: a system
+            // service's window (an Open or Save panel), and the frontmost
+            // app when the user switched to it after the app keys go to
+            // was chosen (they are working there now).
             let working = workingPID
             let hit = BackgroundHit.check(windows, x: first.at.x, y: first.at.y, target: working, own: ownPID)
             switch (hit, working) {
             case (.target, let w?):
                 pid = w
-            case (.covered, let w?):
-                return offTargetPoint(hit, shot: first.shot, pid: w, windows: windows, planned: planned, cursor: cursor)
+            case (.covered(let front), let w?):
+                guard !refuses(hit) || userSwitched(to: front.pid) else {
+                    return offTargetPoint(hit, shot: first.shot, pid: w, windows: windows, planned: planned, cursor: cursor,
+                                          keysGoThere: true)
+                }
+                pid = front.pid
             case (.otherApp(let front), _):
                 pid = front.pid
             default:  // no app window there: the app keys go to, refused below unless AX acts
@@ -427,13 +488,21 @@ public final class Executor {
         } else {
             guard let p = targetPID(at: cursor) else { return fail("no_target_app") }
             pid = p
+            // A fixed target is checked before AX too: its hit test answers
+            // for a window that another app's covers at the point.
+            if let first = points.first {
+                let hit = BackgroundHit.check(windows, x: first.at.x, y: first.at.y, target: p, own: ownPID)
+                if case .covered = hit, refuses(hit) {
+                    return offTargetPoint(hit, shot: first.shot, pid: p, windows: windows, planned: planned, cursor: cursor)
+                }
+            }
         }
         if !held.isEmpty && lastPID != pid {
             releaseAll()
             return fail("target_changed")
         }
-        let keyTarget = (lastPID, pendingOpenPath)  // kept when the line is refused below
-        lastPID = pid
+        let keyTarget = (lastPID, pendingOpenPath, frontWhenChosen)  // kept when the line is refused below
+        work(in: pid)
         pendingOpenPath = nil
         if let selection, case .type(let text) = cmd {
             return replaceSelection(selection, text: text, pid: pid, requested: nil, planned: planned)
@@ -443,7 +512,7 @@ public final class Executor {
         // AX first.
         switch preferAX ? cmd : .wait(ms: 0) {
         case .click(_, _, let button, let count) where button == .left && count == 1:
-            if let p = cursor, let hit = app.elementOrDeepest(at: p) {
+            if let p = cursor, let hit = axElementAt(pid, p) {
                 if let out = axClick(hit, planned: planned, cursor: p) { return out }
             }
         case .type(let text):
@@ -469,9 +538,10 @@ public final class Executor {
         // posted (a drag that would start or end on another window included).
         for p in points {
             let hit = BackgroundHit.check(windows, x: p.at.x, y: p.at.y, target: pid, own: ownPID)
-            if hit != .target {
-                (lastPID, pendingOpenPath) = keyTarget
-                return offTargetPoint(hit, shot: p.shot, pid: pid, windows: windows, planned: planned, cursor: cursor)
+            if refuses(hit) {
+                (lastPID, pendingOpenPath, frontWhenChosen) = keyTarget
+                return offTargetPoint(hit, shot: p.shot, pid: pid, windows: windows, planned: planned, cursor: cursor,
+                                      keysGoThere: pid == workingPID)
             }
         }
         let t = clock.now()
@@ -809,6 +879,7 @@ public final class Executor {
             return ExecOutcome(ok: true, via: "dry-run", postedAt: clock.now(), observed: ["open": kind])
         }
         let t = clock.now()
+        let front = frontmostPID()  // before the app opens, which may bring itself forward
         if let err = performOpen(target, mode == .drive) { return fail(err) }
         // Background opens without bringing the app forward, so nothing says
         // where the next keys go: a `press cmd+l` straight after `open
@@ -819,9 +890,11 @@ public final class Executor {
             switch target {
             case .app(let path):
                 pendingOpenPath = path
+                frontWhenChosen = front
             case .link(let url, let browser):
                 lastPID = nil
                 pendingOpenPath = (browser ?? defaultHandler(url))?.path
+                frontWhenChosen = front
             case .folder: break
             }
             if let path = pendingOpenPath, let pid = runningPID(path) {
@@ -917,7 +990,7 @@ public final class Executor {
             releaseAll()
             return fail("target_changed")
         }
-        lastPID = pid
+        work(in: pid)
         let app = AXNode.application(pid: pid)
         let t = clock.now()
 

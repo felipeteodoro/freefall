@@ -126,8 +126,9 @@ def test_a_covered_point_reaches_the_planner_with_its_reason(monkeypatch):
     seen = []
     planner(monkeypatch, [["click 67 7", "drag 38 50 89 50"], ['done "asked the user to bring Brave forward"']], seen)
     refusal = (
-        'off_target_point: point (67, 7) is covered by "Claude", with "Brave Browser" behind it; nothing was sent. '
-        'Bring "Brave Browser" to the front or switch to Drive mode'
+        'off_target_point: point (67, 7) is on "Claude", with "Brave Browser" (the app your keys go to) behind it; '
+        'nothing was sent. To act on "Claude", write open "Claude" first; to act on "Brave Browser", ask the user '
+        "to bring it to the front"
     )
 
     async def run():
@@ -148,7 +149,7 @@ def test_a_covered_point_reaches_the_planner_with_its_reason(monkeypatch):
     feedback = seen[1][1]
     assert f"click 67 7 failed: {refusal}" in feedback
     assert "click 67 7 did not run (off_target_point)" in feedback
-    assert RECOVERY_HINTS["off_target_point"] in feedback and "Drive mode" in feedback
+    assert RECOVERY_HINTS["off_target_point"] in feedback and "bring it to the front" in feedback
 
 
 @pytest.mark.parametrize(
