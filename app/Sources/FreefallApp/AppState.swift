@@ -1223,17 +1223,21 @@ final class AppState: ObservableObject {
         }
         mic.onChunk = { [weak self] c in
             guard let self else { return }
+            // The generation check and the send happen under one lock, so
+            // once endAudioCapture moved the generation on, no chunk of this
+            // run goes out and the main thread reads a final pressChunks.
             self.audioWatchLock.lock()
-            let current = self.audioGeneration
-            self.audioWatchLock.unlock()
-            guard current == gen else { return }
+            guard self.audioGeneration == gen, !requiresLive || self.live else {
+                self.audioWatchLock.unlock()
+                return
+            }
             if requiresLive {
-                guard self.live else { return }
                 self.audioSeq &+= 1
                 self.session?.sendAudio(c, seq: self.audioSeq)
             } else {
                 self.sendPressAudio(c)
             }
+            self.audioWatchLock.unlock()
             self.noteAudio(gen, at: self.audioClock())
         }
         stopAudioWatch?()
@@ -1293,6 +1297,18 @@ final class AppState: ObservableObject {
     func checkMicrophoneAudio() {
         guard listening || live else { return }
         let now = audioClock()
+        if mic.waitingForInput {
+            // The microphone waits for its input to settle (a headset
+            // switching profiles reads 0 Hz); its own limits end a dead wait
+            // with "Microphone unavailable". The watchdog starts over, so a
+            // normal switch shows no "No microphone audio" and is not counted
+            // toward micStopAfter.
+            audioWatchLock.lock()
+            audioWatch.start(now: now)
+            audioWatchLock.unlock()
+            clearAudioWarning()
+            return
+        }
         audioWatchLock.lock()
         let stalled = audioWatch.check(now: now)
         let stalledFor = audioWatch.stalledFor(now: now)
@@ -1390,7 +1406,8 @@ final class AppState: ObservableObject {
         }
     }
 
-    /// One chunk of the press's audio to the brain.
+    /// One chunk of the press's audio to the brain. The microphone's callback
+    /// calls it holding `audioWatchLock` (it must not take the lock itself).
     func sendPressAudio(_ chunk: Data) {
         audioSeq &+= 1
         pressChunks += 1

@@ -11,6 +11,9 @@ private final class FakeMic: MicrophoneStreaming {
     var onLevel: ((Double) -> Void)?
     var deviceID: UInt32?
     var startError: Error?
+    /// Like a headset switching profiles: the input reads 0 Hz and no audio comes.
+    var waiting = false
+    var waitingForInput: Bool { waiting }
     private(set) var starts = 0
     private(set) var stops = 0
 
@@ -346,4 +349,60 @@ private func runOverlayErrorReset(_ state: AppState) {
     mic.emit(Data(repeating: 0, count: 1920))  // nor does the recovery
     #expect(state.overlay.model.state == .waiting && state.overlay.model.confirm != nil)
     state.endLive(notify: false)
+}
+
+// MARK: - The microphone's own wait (a headset switching profiles)
+
+@MainActor @Test func noWarningWhileTheMicrophoneSettlesAndTheWatchStartsOverAfter() {
+    let mic = FakeMic()
+    let state = watchState(mic)
+    var now: TimeInterval = 50
+    state.audioClock = { now }
+    state.startListening()
+    mic.waiting = true
+
+    now += 2.1
+    state.checkMicrophoneAudio()
+    #expect(state.overlay.model.state == .listening, "a profile switch is not 'no audio'")
+    now = 50 + AppState.micStopAfter + 1
+    state.checkMicrophoneAudio()
+    #expect(state.listening && mic.stops == 0, "the microphone's own limits end a dead wait, not the watchdog")
+
+    mic.waiting = false
+    now += 1.9
+    state.checkMicrophoneAudio()
+    #expect(state.overlay.model.state == .listening, "the stall counts from the end of the wait")
+    now += 0.2
+    state.checkMicrophoneAudio()
+    #expect(state.overlay.model.labelText == AppState.noAudioWarning)
+    state.stopListening()
+}
+
+@MainActor @Test func aWarningShownBeforeTheWaitIsClearedWhenTheWaitStarts() {
+    let mic = FakeMic()
+    let state = watchState(mic)
+    var now: TimeInterval = 70
+    state.audioClock = { now }
+    state.startListening()
+
+    now += 2.1
+    state.checkMicrophoneAudio()
+    #expect(state.overlay.model.labelText == AppState.noAudioWarning)
+    mic.waiting = true
+    now += 0.25
+    state.checkMicrophoneAudio()
+    #expect(state.overlay.model.state == .listening)
+    state.stopListening()
+}
+
+@MainActor @Test func aChunkAfterThePressEndedIsNeitherSentNorCounted() {
+    let mic = FakeMic()
+    let state = watchState(mic)
+    state.startListening()
+    mic.emit(Data(repeating: 0, count: 1920))
+    #expect(state.pressChunks == 1)
+    let seq = state.audioSeq
+    state.stopListening()
+    mic.emit(Data(repeating: 0, count: 1920))  // a tap callback that came late
+    #expect(state.pressChunks == 1 && state.audioSeq == seq)
 }
