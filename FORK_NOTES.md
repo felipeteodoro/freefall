@@ -29,6 +29,13 @@ local). Atualizado a cada rodada de trabalho.
 | `fix/drawing-tips-and-voice-vocab` | rodada 4: dicas do Excalidraw e nomes de apps para o whisper local | revisado ("ship" com ajustes, feitos), no `felipe/dev` |
 | `fix/input-permission-check` | sem Acessibilidade, recusar a entrada e dizer o que ligar | revisado ("ship" com ajustes, feitos), no `felipe/dev` |
 | `merge/upstream-v0.3.0` | versão oficial 0.3.0 (301ada2) juntada ao fork | revisado (fusão correta; 2 ajustes do microfone, feitos), no `felipe/dev` |
+| `fix/look-after-open` | abrir um link e dizer "pronto" na mesma resposta ganha uma olhada na tela | testado, no `felipe/dev` |
+
+## Abrir link e dizer "pronto" (17/12, noite)
+
+**O que aconteceu:** no teste das 20:55 ("Dá play em Fate of Ophelia", Background), o Freefall tentou `open "Spotify"`, que falhou porque o app do Spotify não está instalado; abriu então a busca do Spotify Web no Brave, esperou 3 s e escreveu `done "Opened Spotify search for Fate of Ophelia"` na mesma resposta, sem tocar nada. O "olhar antes do pronto" da rodada 4 só valia para clique, arrasto, digitação, tecla e rolagem; `open` ficava de fora. Nas duas tentativas antes, o whisper ouviu o nome da música como "Most of Lights" e "Feito a seu filha"; o Freefall pediu esclarecimento nas duas, sem chutar.
+
+**Correção** (`fix/look-after-open`): um `open` de link (com `https://`, `mailto:` ou domínio sem esquema, do jeito que o `open` lê) entra na olhada: o "pronto" fica segurado e o modelo ganha um turno com a tela nova (uma vez por tarefa, como antes). `open` de app continua com a checagem própria (#86: o app aberto tem de estar na frente), sem turno a mais. Suíte Python: 5927 passando, 44 pulados, 3 falhas esperadas; ruff limpo.
 
 ## Versão oficial 0.3.0 juntada (17/12, noite)
 
