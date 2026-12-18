@@ -30,6 +30,20 @@ local). Atualizado a cada rodada de trabalho.
 | `fix/input-permission-check` | sem Acessibilidade, recusar a entrada e dizer o que ligar | revisado ("ship" com ajustes, feitos), no `felipe/dev` |
 | `merge/upstream-v0.3.0` | versão oficial 0.3.0 (301ada2) juntada ao fork | revisado (fusão correta; 2 ajustes do microfone, feitos), no `felipe/dev` |
 | `fix/look-after-open` | abrir um link e dizer "pronto" na mesma resposta ganha uma olhada na tela | testado, no `felipe/dev` |
+| `feat/whole-screen-elements` | PR #1820 do projeto original (lista de elementos no modo tela inteira), com ajustes do fork | revisado (4 erros achados, corrigidos), no `felipe/dev` |
+
+## Clique no YouTube pelo Background: lista de elementos na tela inteira (18/12, madrugada)
+
+**O que aconteceu:** no teste das 23:46 ("Open Brave and go to youtube.com and play Fate of Ophelia", Background), o Freefall abriu a busca do YouTube no Brave e olhou a tela antes do "pronto" (correção anterior funcionando), mas o vídeo não tocou. Os cliques foram por coordenada (`click 742 112`), mandados ao processo do Brave (`pid-events`), e a página não reagiu. No histórico inteiro, nenhum clique no Brave saiu como `ax-press`: no Background sem modo Privado o app não manda ao modelo a lista de botões e links (`ax.elements`), então o modelo chuta pixels (problema #1726 do projeto original). Na última tentativa ele clicou de novo e disse "pronto" sem outra olhada (a olhada é uma por tarefa).
+
+**Correção** (`feat/whole-screen-elements`, juntada ao `felipe/dev`): o PR #1820 do projeto original (de pragnakalpdev23, ainda aberto lá) manda a lista também na tela inteira, do app em que o Freefall trabalha. O contexto diz de que app é a lista e, se ele estiver atrás de outro, que não é para abrir de novo; o modelo age com `press #N`, que no navegador é um AXPress no link, sem depender do clique chegar à página. Ajustes do fork sobre o PR:
+- a acessibilidade das páginas (AXManualAccessibility) liga pelo mecanismo que o app já tinha (`SecureFieldMask`): vale para Brave, Chrome e outros Chromium além do Electron, e é desligada ao fechar a sessão (o PR ligava em qualquer app e nunca desligava);
+- revisão independente achou 4 erros, corrigidos: no Drive a lista ficava presa num app antigo (agora só o Background sem app alvo lê o app de trabalho; Drive lê o app da frente); o clique de reserva de `press #N` podia cair na janela de outro app (agora é recusado com `off_target_element`); a checagem de segurança, a de chat, as gravações e o `point` usavam elementos do app escondido para cliques por pixel (agora ignoram a lista quando o app dela não está na frente); e o WhatsApp na frente deixava de contar como tarefa de mensagem (agora conta);
+- sem o limite de 30 s do PR: a lista segue o app que recebe as teclas, até o usuário trocar de app.
+
+**Privacidade:** nomes e valores curtos (até 120 caracteres) dos controles do app de trabalho vão para o modelo mesmo com ele atrás de outras janelas. Campos de senha continuam fora.
+
+**Testes:** Python 5931 passando, 44 pulados, 3 falhas esperadas; ruff limpo; Swift Core 320, Client 374, App 115. **Não testado ao vivo** se o Brave expõe os links do YouTube na lista (a sessão do Claude não tem Acessibilidade para conferir): falta o Felipe testar.
 
 ## Abrir link e dizer "pronto" (17/12, noite)
 
