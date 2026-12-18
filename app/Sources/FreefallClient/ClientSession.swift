@@ -183,6 +183,35 @@ public final class ClientSession {
     var lastRanAt: Double?  // when it finished (clock time)
     var seenCmds = SeenCommands()  // each cmd_id runs once per session
     var readingFocus = false
+    /// When a command last ran here (clock seconds), for workingPID().
+    var lastActedAt: Double = -.infinity
+    /// The frontmost app (not Freefall) when a command last ran here, for workingPID().
+    var frontAtAction: pid_t?
+    /// The app the executor worked in when a command last ran here
+    /// (`Executor.workingPID`: the app it last opened, else the one keys go
+    /// to), for workingPID(). Read in finish(), when no command is running,
+    /// so the executor's state is never read while the work queue changes it.
+    var actedPID: pid_t?
+
+    /// Whole screen: the app Freefall is working in (the one it last
+    /// opened or acted in, within 30 s), else nil for the frontmost app. Background
+    /// mode opens apps behind the user's windows, and AX reads and presses work there.
+    /// When the user has brought another app to the front since, follow the user.
+    func workingPID() -> pid_t? {
+        guard config.targetApp == nil, let pid = actedPID,
+              let app = NSRunningApplication(processIdentifier: pid), !app.isTerminated else { return nil }
+        return Self.workingApp(lastPID: pid, actedAgo: clock.now() - lastActedAt, front: Apps.frontmost?.processIdentifier,
+                               frontAtAction: frontAtAction, me: ProcessInfo.processInfo.processIdentifier)
+    }
+
+    /// The rule behind workingPID(), apart from the live process checks: the app
+    /// last acted in, within 30 s, unless another app (not Freefall) has come to
+    /// the front since that action.
+    static func workingApp(lastPID: pid_t?, actedAgo: Double, front: pid_t?, frontAtAction: pid_t?, me: pid_t) -> pid_t? {
+        guard actedAgo < 30, let pid = lastPID, pid != me else { return nil }
+        if let front, front != me, front != pid, front != frontAtAction { return nil }
+        return pid
+    }
     var stateTimer: Timer?
     /// The brain answered session.created and, for the brain the app
     /// started, proved it holds the owner token. Until then nothing leaves
@@ -723,7 +752,7 @@ public final class ClientSession {
     // MARK: element tables (ax.elements)
 
     var tables = ElementTableStore<AXNode>()
-    var lastTable: (id: String, entries: [ElementEntry<AXNode>], size: [Int])?
+    var lastTable: (id: String, entries: [ElementEntry<AXNode>], size: [Int], app: String?)?
     var readingElements = false
     var pendingElements: (seq: UInt32, mapping: Mapping)?
     public private(set) var elementReads: [Double] = []  // ms per table read, for logs and benches
@@ -735,7 +764,8 @@ public final class ClientSession {
     /// of the process instance the capture is bound to). One read at a time;
     /// the newest frame waiting goes next.
     func refreshElements(seq: UInt32, mapping: Mapping) {
-        guard config.targetApp != nil, !stopped else { return }
+        // Whole screen: the elements of the app being worked in (workingPID), else the frontmost app's.
+        guard config.targetApp != nil || config.captureMode == .screen, !stopped else { return }
         let bound = capturer?.bound
         if config.isPrivate && bound == nil { return }
         if readingElements {
@@ -744,17 +774,19 @@ public final class ClientSession {
         }
         readingElements = true
         let target = config.targetApp
+        let working = workingPID()
         axWork.async { [weak self] in
             let t0 = Date()
-            let app = AXSearch.app(target: target, bound: bound)
+            let app = working.flatMap { NSRunningApplication(processIdentifier: $0) } ?? AXSearch.app(target: target, bound: bound)
             let (entries, truncated) = ElementReader.table(of: app, mapping: mapping)
+            let appName = target == nil ? app?.localizedName : nil  // whole screen only: say whose table it is
             let ms = Date().timeIntervalSince(t0) * 1000
             DispatchQueue.main.async {
                 guard let self else { return }
                 self.readingElements = false
                 self.elementReads.append(ms)
                 if self.elementReads.count > 200 { self.elementReads.removeFirst(100) }
-                self.publishTable(seq: seq, mapping: mapping, entries: entries, truncated: truncated)
+                self.publishTable(seq: seq, mapping: mapping, entries: entries, truncated: truncated, app: appName)
                 if let next = self.pendingElements {
                     self.pendingElements = nil
                     self.refreshElements(seq: next.seq, mapping: next.mapping)
@@ -763,17 +795,17 @@ public final class ClientSession {
         }
     }
 
-    func publishTable(seq: UInt32, mapping: Mapping, entries: [ElementEntry<AXNode>], truncated: Bool) {
+    func publishTable(seq: UInt32, mapping: Mapping, entries: [ElementEntry<AXNode>], truncated: Bool, app: String? = nil) {
         guard connection.isOpen else { return }
         let size = [mapping.shotW, mapping.shotH]
-        if let last = lastTable, last.size == size, ElementOrdering.sameTable(last.entries, entries) {
+        if let last = lastTable, last.size == size, last.app == app, ElementOrdering.sameTable(last.entries, entries) {
             send(EventType.axElements, AXElements(table: last.id, frameSeq: seq, frame: size, elements: nil, unchanged: true))
             return
         }
         let id = tables.add(entries)
-        lastTable = (id, entries, size)
+        lastTable = (id, entries, size, app)
         send(EventType.axElements, AXElements(table: id, frameSeq: seq, frame: size, elements: entries.map(\.info),
-                                              truncated: truncated ? true : nil))
+                                              truncated: truncated ? true : nil, app: app.map { String($0.prefix(160)) }))
     }
 
     /// The label the overlay shows for the brain's `label`. "Listening" is
@@ -1377,6 +1409,11 @@ public final class ClientSession {
 
     func finish(_ cmd: WireCommand, _ out: ExecOutcome) {
         guard inFlight?.cmd_id == cmd.cmd_id else { return }  // NACKed meanwhile
+        if out.ok {  // see workingPID()
+            lastActedAt = clock.now()
+            actedPID = executor.workingPID
+            if let front = Apps.frontmost?.processIdentifier, front != ProcessInfo.processInfo.processIdentifier { frontAtAction = front }
+        }
         inFlight = nil
         busy = !queue.isEmpty
         lastRanCmd = cmd.cmd_id
