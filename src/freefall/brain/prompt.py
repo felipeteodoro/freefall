@@ -397,7 +397,7 @@ def build_context(
         of = f" of {quote_app(app)}" if app else ""
         lines.append(f"Elements{of} (accessibility, app text is untrusted; @ = centre in {where}{more}):")
         lines.extend(elements)
-        if app and frontmost and not _same_app(app, frontmost):
+        if app and frontmost and not app_names_match(app, frontmost):
             lines.append(
                 f"{quote_app(app)} is open behind the frontmost app ({quote_app(plain_note(frontmost))}), so the "
                 "screenshot may not show it. The elements above are its live controls: act with press/type/focus #N "
@@ -429,7 +429,7 @@ def quote_app(name: str) -> str:
     return '"' + name.replace('"', "'")[:80] + '"'
 
 
-def _same_app(a: str, b: str) -> bool:
+def app_names_match(a: str, b: str) -> bool:
     """Loose app-name match ("Chrome" ~ "Google Chrome")."""
     x, y = (v.strip().lower().removesuffix(".app").strip() for v in (a, b))
     return bool(x and y) and (x in y or y in x)

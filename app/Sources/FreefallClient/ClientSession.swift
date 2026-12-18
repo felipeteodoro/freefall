@@ -183,33 +183,34 @@ public final class ClientSession {
     var lastRanAt: Double?  // when it finished (clock time)
     var seenCmds = SeenCommands()  // each cmd_id runs once per session
     var readingFocus = false
-    /// When a command last ran here (clock seconds), for workingPID().
-    var lastActedAt: Double = -.infinity
-    /// The frontmost app (not Freefall) when a command last ran here, for workingPID().
-    var frontAtAction: pid_t?
-    /// The app the executor worked in when a command last ran here
+    /// Background without a target app: the app the executor works in
     /// (`Executor.workingPID`: the app it last opened, else the one keys go
-    /// to), for workingPID(). Read in finish(), when no command is running,
-    /// so the executor's state is never read while the work queue changes it.
+    /// to) and the app that was in front when it was chosen
+    /// (`Executor.frontWhenChosen`), for workingPID(). Read in finish(),
+    /// when no command is running, so the executor's state is never read
+    /// while the work queue changes it. Nil in other modes.
     var actedPID: pid_t?
+    var actedFront: pid_t?
 
-    /// Whole screen: the app Freefall is working in (the one it last
-    /// opened or acted in, within 30 s), else nil for the frontmost app. Background
-    /// mode opens apps behind the user's windows, and AX reads and presses work there.
-    /// When the user has brought another app to the front since, follow the user.
+    /// Background on the whole screen: the app Freefall works in, which keys
+    /// go to and which can be behind the user's windows (AX reads and presses
+    /// work there), else nil for the frontmost app. When the user has brought
+    /// another app to the front since it was chosen, follow the user, as the
+    /// executor does for clicks (`Executor.userSwitched`). Drive acts on what
+    /// is in front, so it always reads the frontmost app.
     func workingPID() -> pid_t? {
-        guard config.targetApp == nil, let pid = actedPID,
+        guard Self.readsKeyTargetFocus(mode: config.mode, hasTarget: config.targetApp != nil), let pid = actedPID,
               let app = NSRunningApplication(processIdentifier: pid), !app.isTerminated else { return nil }
-        return Self.workingApp(lastPID: pid, actedAgo: clock.now() - lastActedAt, front: Apps.frontmost?.processIdentifier,
-                               frontAtAction: frontAtAction, me: ProcessInfo.processInfo.processIdentifier)
+        return Self.workingApp(working: pid, front: Apps.frontmost?.processIdentifier, frontWhenChosen: actedFront,
+                               me: ProcessInfo.processInfo.processIdentifier)
     }
 
-    /// The rule behind workingPID(), apart from the live process checks: the app
-    /// last acted in, within 30 s, unless another app (not Freefall) has come to
-    /// the front since that action.
-    static func workingApp(lastPID: pid_t?, actedAgo: Double, front: pid_t?, frontAtAction: pid_t?, me: pid_t) -> pid_t? {
-        guard actedAgo < 30, let pid = lastPID, pid != me else { return nil }
-        if let front, front != me, front != pid, front != frontAtAction { return nil }
+    /// The rule behind workingPID(), apart from the live process checks: the
+    /// app Freefall works in, unless another app (not Freefall) has come to
+    /// the front since it was chosen.
+    static func workingApp(working: pid_t?, front: pid_t?, frontWhenChosen: pid_t?, me: pid_t) -> pid_t? {
+        guard let pid = working, pid != me else { return nil }
+        if let front, front != me, front != pid, front != frontWhenChosen { return nil }
         return pid
     }
     var stateTimer: Timer?
@@ -1409,10 +1410,13 @@ public final class ClientSession {
 
     func finish(_ cmd: WireCommand, _ out: ExecOutcome) {
         guard inFlight?.cmd_id == cmd.cmd_id else { return }  // NACKed meanwhile
-        if out.ok {  // see workingPID()
-            lastActedAt = clock.now()
+        // See workingPID(): no command runs now, so the executor's state is stable.
+        if Self.readsKeyTargetFocus(mode: config.mode, hasTarget: config.targetApp != nil) {
             actedPID = executor.workingPID
-            if let front = Apps.frontmost?.processIdentifier, front != ProcessInfo.processInfo.processIdentifier { frontAtAction = front }
+            actedFront = executor.frontWhenChosen
+        } else {
+            actedPID = nil
+            actedFront = nil
         }
         inFlight = nil
         busy = !queue.isEmpty

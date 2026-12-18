@@ -1167,6 +1167,7 @@ public final class Executor {
             return fail("target_changed")
         }
         work(in: pid)
+        pendingOpenPath = nil  // the element names the app keys go to now, as a click does
         let app = AXNode.application(pid: pid)
         let t = clock.now()
 
@@ -1180,6 +1181,13 @@ public final class Executor {
             if axOnly { return Self.axFocusFailed }
             guard let p = center, let m = mapping, let shot = m.toShot(Double(p.x), Double(p.y)) else {
                 return fail("no_frame_mapping")
+            }
+            // Whole screen: the element's app must be the one in front at its
+            // centre, or the click (and the keys after it) would reach another
+            // app's window there. With a target app the pixel path checks it.
+            if targetApp == nil,
+               BackgroundHit.check(screenWindows(), x: Double(p.x), y: Double(p.y), target: pid, own: ownPID) != .target {
+                return fail("off_target_element", "another window is in front of the element; nothing was clicked")
             }
             switch c {
             case .click: return execute(.click(x: shot.x, y: shot.y, button: .left, count: 1), mapping: m)

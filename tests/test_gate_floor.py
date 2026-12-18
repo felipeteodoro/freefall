@@ -148,3 +148,33 @@ def test_the_brain_names_the_element_under_a_pixel_click():
     assert brain._under(parse_line('type "x"')) == ""
     brain.table = None
     assert brain._under(parse_line("click 70 74")) == ""
+
+
+def test_a_whole_screen_table_of_an_app_behind_names_nothing_under_a_pixel_click():
+    """A pixel click lands on the app in front, not on the app a whole-screen
+    table lists behind it: its elements must not name the click's target
+    (a "Send" in front could be judged as the hidden app's link)."""
+    brain, _, _, _ = make('done "x"\n', platform="macos")
+    brain.table = parse_table(dict(payload(*FILES), app="Brave Browser"))
+    brain._turn_front = "WhatsApp"
+    assert brain._under(parse_line("click 70 74")) == ""
+    assert brain._snap(parse_line("point 70 74")).verb == "point_at"
+    brain._turn_front = "Brave Browser"  # the table's app is in front: its elements are what is clicked
+    assert brain._under(parse_line("click 70 74")) == 'button "Delete selected"'
+    assert brain._snap(parse_line("point 70 74")).verb == "el_point"
+    brain._turn_front = None  # front unknown: as before
+    assert brain._under(parse_line("click 70 74")) == 'button "Delete selected"'
+    brain.table = files_table()  # a target app's table (no `app`) is always the clicked app's
+    brain._turn_front = "WhatsApp"
+    assert brain._under(parse_line("click 70 74")) == 'button "Delete selected"'
+
+
+def test_a_chat_app_in_front_makes_a_message_task_while_working_behind_it():
+    brain, _, _, _ = make('done "x"\n', platform="macos")
+    brain.task = "click the first one"  # no message words: the apps decide
+    brain._opens = []
+    brain._turn_app = "Brave Browser"
+    brain._turn_front = "WhatsApp"
+    assert brain._messaging()
+    brain._turn_front = "Brave Browser"
+    assert not brain._messaging()

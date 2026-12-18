@@ -27,6 +27,7 @@ from ..app_tips import tips_for
 from ..capture.ring import shows_after
 from ..clock import ActionTiming, SessionClock
 from .. import draw
+from ..elements import ElementTable
 from ..commands import (
     GUIDE_VERBS,
     MAX_LABEL_CHARS,
@@ -67,7 +68,7 @@ from ..tasks import TaskStore
 from ..telemetry import Telemetry
 from ..types import Frame
 from ..platforms import resolve_platform
-from .prompt import MESSAGING_HINT, build_context, system_prompt
+from .prompt import MESSAGING_HINT, app_names_match, build_context, system_prompt
 from .stream_guard import StreamGuard
 
 DEICTIC = re.compile(r"\b(this|that|these|those|here|there|it)\b", re.I)
@@ -906,6 +907,7 @@ class Brain:
         self._search_focus = False
         self._opens: list[str] = []
         self._turn_app: str | None = None
+        self._turn_front: str | None = None  # the frontmost app as this turn read it
 
     # ------------------------------------------------------------------ utils
     def _log(self, type_: str, **fields) -> None:
@@ -1288,9 +1290,24 @@ class Brain:
         if line not in self.feedback:
             self.feedback.append(line)
 
+    def _pixel_table(self) -> ElementTable | None:
+        """This turn's table, for what a pixel point is on (the gate, the
+        chat check, recordings, `point` snapping). None for a whole-screen
+        table of an app that is not in front (`table.app`): a pixel click
+        lands on the app in front there, not on the app the table lists, so
+        its elements would name the wrong control. Element lines (`press #N`)
+        still use the table."""
+        table = self.table
+        if table is None:
+            return None
+        front = self._turn_front
+        if table.app and front and not app_names_match(table.app, front):
+            return None
+        return table
+
     def _hit(self, x: int, y: int) -> dict | None:
         """The smallest element of this turn's table under a point, or None."""
-        table = self.table
+        table = self._pixel_table()
         if table is None:
             return None
         hits = [
@@ -1312,8 +1329,11 @@ class Brain:
     # ------------------------------------------------------------ chat target
     def _messaging(self) -> bool:
         """Is this run a message to someone (`is_messaging`): its task, what
-        it opened, or the app this turn works in."""
-        return is_messaging(getattr(self, "task", "") or "", [*self._opens, self._turn_app or ""])
+        it opened, the app this turn works in, or the app in front (which a
+        click on its window moves input to, even while Freefall works in
+        another app behind it)."""
+        apps = [*self._opens, self._turn_app or "", self._turn_front or ""]
+        return is_messaging(getattr(self, "task", "") or "", apps)
 
     def _holds_for_chat(self, cmd: Command) -> bool:
         """True for a line that would type or send in a message task after a
@@ -1632,7 +1652,7 @@ class Brain:
         the client then flies to the element's exact frame (re-read when it
         runs) instead of the model's pixel guess. The smallest element under
         the point wins; with none, the pixel point stays."""
-        table = self.table
+        table = self._pixel_table()
         if table is None or cmd.verb != "point_at":
             return cmd
         x, y = cmd.args["x"], cmd.args["y"]
@@ -2364,6 +2384,7 @@ class Brain:
         cursor_px = self._cursor_px(frame)
         a = self.tasks.get(self.note_task_id) if self.note_task_id is not None else self.tasks.active()
         front = self.frontmost_app()  # read once: the context and the notes use the same reading
+        self._turn_front = front
         self._turn_app = self.notes_app(front)  # asked once per turn: notes and the chat check read it
         hints = self.hints
         if self._chat_check and self._messaging():
