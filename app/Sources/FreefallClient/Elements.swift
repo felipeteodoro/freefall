@@ -4,9 +4,11 @@ import FreefallCore
 /// Reads the target app's element table (`ax.elements`) with the same walk
 /// `ax.query` uses (`AXSearch`), and re-reads one element before acting.
 ///
-/// Privacy: only the app the capture is bound to (pid plus start time) is
-/// read, never another app; password fields and what is under them are never
-/// listed; elements whose top-left is not on the frame are skipped.
+/// Privacy: only one app is read: the one the capture is bound to (pid plus
+/// start time), or on the whole screen the app Freefall works in (else the
+/// frontmost app), which can be behind other windows; password fields and
+/// what is under them are never listed; elements whose top-left is not on
+/// the frame are skipped.
 public enum ElementReader {
     /// Roles the model acts on directly (listed first).
     static let actionable: Set<String> = AXNode.textRoles.union(AXNode.pressRoles).union(["AXCell", "AXRow"])
@@ -23,6 +25,11 @@ public enum ElementReader {
     public static func table(of app: NSRunningApplication?, mapping: Mapping?, limit: Int = ElementOrdering.defaultLimit)
         -> (entries: [ElementEntry<AXNode>], truncated: Bool)
     {
+        // Electron apps (Mattermost, Slack, VS Code) and Chromium browsers (Brave,
+        // Chrome) build their accessibility tree, web pages included, only when
+        // asked: AXManualAccessibility, once per process, set back when the
+        // session closes or the app quits (`SecureFieldMask`). Other apps are skipped.
+        if let app { SecureFieldMask.enableManualAccessibility(pid: app.processIdentifier) }
         let (_, found) = AXSearch.collect(of: app, mapping: mapping, limit: limit * 3, maxNodes: 4000)
         let entries: [ElementEntry<AXNode>] = found.compactMap { node, info in
             guard let snap = snapshot(node) else { return nil }

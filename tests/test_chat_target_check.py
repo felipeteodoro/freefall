@@ -243,7 +243,7 @@ def test_opening_a_chat_app_makes_any_task_a_message_task():
 
 def test_the_app_the_client_works_in_makes_a_message_task():
     brain, provider, backend = run([CLICK_AND_SEND, SEND])
-    brain.notes_app = lambda: "WhatsApp"
+    brain.notes_app = lambda front=None: "WhatsApp"
     asyncio.run(brain.run(PLAIN))
     assert typed(backend) == [SENT] and returns(backend) == 1
 

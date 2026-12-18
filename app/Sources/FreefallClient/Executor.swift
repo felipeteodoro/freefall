@@ -988,7 +988,6 @@ public final class Executor {
     /// Set by the session. Missing capture identity must never select a default browser.
     public var targetBrowser: () -> URL? = { nil }
     public var defaultHandler: (URL) -> URL? = { NSWorkspace.shared.urlForApplication(toOpen: $0) }
-
     /// With a target app, `open` may only bring that app forward.
     func isTargetApp(_ path: String) -> Bool {
         guard let t = targetApp?.lowercased() else { return true }
@@ -1139,7 +1138,15 @@ public final class Executor {
             ExecOutcome(ok: false, error: why, via: "none", observed: detail.map { ["detail": $0] } ?? [:])
         }
         if mode == .guide && !cmd.isGuideSafe { return fail(Self.guideRefusal) }
-        guard let name = targetApp, let pid = Apps.find(name)?.processIdentifier else { return fail("no_target_app") }
+        // Whole screen (no target app): the app the element was read from, while it still runs.
+        let pid: pid_t
+        if let name = targetApp {
+            guard let p = Apps.find(name)?.processIdentifier else { return fail("no_target_app") }
+            pid = p
+        } else {
+            guard NSRunningApplication(processIdentifier: expected.pid) != nil else { return fail("no_target_app") }
+            pid = expected.pid
+        }
         guard expected.pid == pid, node.pid == pid else { return fail("off_target_element") }
         let now = ElementReader.snapshot(node)
         if let why = ElementCheck.changed(expected, now) { return fail("stale_target", why) }
@@ -1160,6 +1167,7 @@ public final class Executor {
             return fail("target_changed")
         }
         work(in: pid)
+        pendingOpenPath = nil  // the element names the app keys go to now, as a click does
         let app = AXNode.application(pid: pid)
         let t = clock.now()
 
@@ -1173,6 +1181,13 @@ public final class Executor {
             if axOnly { return Self.axFocusFailed }
             guard let p = center, let m = mapping, let shot = m.toShot(Double(p.x), Double(p.y)) else {
                 return fail("no_frame_mapping")
+            }
+            // Whole screen: the element's app must be the one in front at its
+            // centre, or the click (and the keys after it) would reach another
+            // app's window there. With a target app the pixel path checks it.
+            if targetApp == nil,
+               BackgroundHit.check(screenWindows(), x: Double(p.x), y: Double(p.y), target: pid, own: ownPID) != .target {
+                return fail("off_target_element", "another window is in front of the element; nothing was clicked")
             }
             switch c {
             case .click: return execute(.click(x: shot.x, y: shot.y, button: .left, count: 1), mapping: m)
