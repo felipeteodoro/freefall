@@ -1,5 +1,5 @@
-"""Look before done: a reply that clicks, drags, types or presses keys and
-writes done in the same reply gets one turn on a fresh screenshot to check
+"""Look before done: a reply that clicks, drags, types, presses keys or
+opens a link and writes done in the same reply gets one turn on a fresh screenshot to check
 what those lines did (brain/loop.py `_check_before_done`). Asked to draw in
 Excalidraw, a planner sent tool clicks and drags, then done, and the canvas
 stayed empty: the task ended done without anyone looking.
@@ -246,7 +246,7 @@ def test_a_frame_with_new_bytes_is_not_called_unchanged():
         'answer "The capital of France is Paris."\ndone "answered"\n',
         'say "It is Paris."\ndone "answered"\n',
         'wait 50\ndone "waited"\n',
-        'open "https://example.com"\ndone "opened the page"\n',
+        'open "Notes"\ndone "opened Notes"\n',
         'note "the user likes Paris"\ndone "noted"\n',
     ],
 )
@@ -255,6 +255,41 @@ def test_a_done_without_input_ends_at_once(reply):
     result = asyncio.run(brain.run("what is the capital of France?"))
     assert result.status == "done" and result.turns == 1 and len(provider.calls) == 1
     assert brain._done_checks == 0
+
+
+def test_an_open_and_done_in_one_reply_get_a_look():
+    # Asked to play a song, a planner opened the Spotify web search, waited
+    # and wrote done in the same reply: nothing was played. The look lets it
+    # see the search page and press play.
+    scripts = [
+        'open "https://open.spotify.com/search/Fate%20of%20Ophelia"\nwait 50\ndone "opened the search"\n',
+        'click 40 40\ndone "playing"\n',
+    ]
+    brain, provider, backend, _ = _live(scripts, decider=PASSES)
+    _screen_moves_after_each_action(brain)
+    result = asyncio.run(brain.run("play Fate of Ophelia"))
+    assert result.status == "done" and result.turns == 2 and len(provider.calls) == 2
+    assert result.summary == "playing" and _clicks(backend) == 1
+    second = context(provider, 1)
+    assert "You wrote done in the same reply as your 1 opened link" in second
+    assert "Check that this new screenshot shows the result of those actions" in second
+    assert brain._done_checks == 1
+
+
+@pytest.mark.parametrize("target", ["https://example.com/a", "example.com", "mailto:a@example.com"])
+def test_opens_link_reads_links_the_way_open_does(target):
+    from freefall.brain.loop import opens_link
+    from freefall.commands import parse_line
+
+    assert opens_link(parse_line(f'open "{target}"'))
+
+
+@pytest.mark.parametrize("target", ["Notes", "Brave Browser", "budget.csv", "com.apple.Notes"])
+def test_app_and_file_names_are_not_links(target):
+    from freefall.brain.loop import opens_link
+    from freefall.commands import parse_line
+
+    assert not opens_link(parse_line(f'open "{target}"'))
 
 
 def test_done_alone_after_a_turn_that_looked_ends_normally():
@@ -301,6 +336,7 @@ def test_count_inputs_names_each_kind_once_in_order():
     assert count_inputs([]) == ""
     assert count_inputs(["press", "type", "el_type", "scroll"]) == "1 key press, 2 type lines and 1 scroll"
     assert count_inputs(["hold", "move", "move", "release"]) == "1 hold, 2 moves with the button held and 1 release"
+    assert count_inputs(["open", "click"]) == "1 opened link and 1 click"
 
 
 def test_the_app_session_holds_done_for_a_look_too():

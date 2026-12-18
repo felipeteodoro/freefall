@@ -45,7 +45,7 @@ from ..commands import (
 )
 from ..decide import base as dq
 from ..decide.base import Decider
-from ..open_links import SCHEME
+from ..open_links import SCHEME, instant_link
 from ..providers.base import Message, Provider, ProviderError, ReplyCutOff, blip_delay, next_step, unreadable_reply
 from ..redact import error_text
 from ..safety.gate import (
@@ -164,9 +164,13 @@ MAX_CUT_OFFS = 2
 # in Excalidraw, a planner sent four tool clicks and nine drags, then done,
 # and the canvas stayed empty. Such a done does not end the task: the lines
 # run, the screen settles, and the model gets one more turn on a fresh
-# screenshot to check (`Brain._check_before_done`). `open`, `wait`, `say`,
-# `answer`, notes and drawings on the overlay are not input to an app; a
-# `move` counts only while the mouse button is held (a drag stroke).
+# screenshot to check (`Brain._check_before_done`). An `open` of a link
+# counts too (`opens_link`): asked to play a song, a planner opened the
+# Spotify web search, waited and wrote done in the same reply, and nothing
+# was played. An `open` of an app keeps its own check (the opened app must be
+# in front, #86). `wait`, `say`, `answer`, notes and drawings on the overlay
+# are not input to an app; a `move` counts only while the mouse button is
+# held (a drag stroke).
 DONE_CHECK_VERBS = frozenset(
     {"click", "double", "drag", "scroll", "type", "press", "hold", "release", "el_press", "el_type"}
 )
@@ -191,7 +195,16 @@ INPUT_NAMES = {
     "el_press": ("element press", "element presses"),
     "hold": ("hold", "holds"),
     "release": ("release", "releases"),
+    "open": ("opened link", "opened links"),
 }
+
+
+def opens_link(cmd: Command) -> bool:
+    """An `open` of a URL (a page, a search), with its scheme or as a bare
+    domain the way `open` reads one (`instant_link`): what it shows is only
+    known from the next screenshot, so a done written with it gets a look.
+    App and folder names are not links."""
+    return cmd.verb == "open" and instant_link(str(cmd.args.get("text", "")).strip()) is not None
 
 
 def count_inputs(verbs: Iterable[str]) -> str:
@@ -2093,8 +2106,10 @@ class Brain:
         if res.error is None:
             self._note_chat_switch(cmd, res)
             # Look before done: input that reached the app (a move only as part of a stroke).
-            if cmd.verb in DONE_CHECK_VERBS or (
-                cmd.verb == "move" and (self._held_at is not None or self.gate.mouse_held())
+            if (
+                cmd.verb in DONE_CHECK_VERBS
+                or opens_link(cmd)
+                or (cmd.verb == "move" and (self._held_at is not None or self.gate.mouse_held()))
             ):
                 self._turn_inputs.append(cmd.verb)
                 self._input_t, self._input_client_t = timing.dispatched_t, res.posted_client_t
